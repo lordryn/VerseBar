@@ -258,6 +258,8 @@ pub fn compute_window_dock_nudge(
     })
 }
 
+/// Validated via `hwnd.is_null()` and `IsWindow(hwnd)` before any Win32 call.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub fn try_nudge_external_window_below_bar(
     hwnd: HWND,
     bar_rect: WinRect,

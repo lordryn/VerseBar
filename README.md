@@ -29,9 +29,23 @@ VerseBar is a lightweight, local-only Rust desktop companion for Star Citizen. I
 
 Planned official distribution uses a per-user **Velopack** installer published via GitHub Releases with clean delta updates and no UAC prompts required.
 
-### Code Signing Roadmap
+## Code signing policy
 
-Official Windows binaries and installers are planned to be Authenticode-signed through the **SignPath Foundation** open-source code signing program once public releases begin.
+Free code signing is planned to be provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/), once the project meets program eligibility and builds reputation through initial public releases.
+
+In the meantime, official releases are built reproducibly on GitHub Actions (`x86_64-pc-windows-msvc`) and published with `SHA256SUMS.txt` checksums.
+
+### Team Roles
+
+- **Committers and Reviewers:** [@lordryn](https://github.com/lordryn)
+- **Approvers:** [@lordryn](https://github.com/lordryn)
+
+### Privacy
+
+This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
+
+- Local configuration, `Game.log` events, SC 5.0 loopback telemetry, and watchlists stay on your machine.
+- Optional lookups initiated by the user (e.g., public RSI dossier queries, UEX 2.0 market lookups, embedded WebView2 reference tools, and update checks) connect directly to those respective services.
 
 ## Building from Source
 
