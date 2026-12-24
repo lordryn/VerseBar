@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-test-hygiene:
+    name: Check, Test, Clippy & Hygiene (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: cargo check
+        run: cargo check --workspace
+
+      - name: cargo test
+        run: cargo test --workspace
+
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets
+
+      - name: Static hygiene scan
+        shell: pwsh
+        run: |
+          $pattern = @(
+            'darkp',
+            '192\.168\.4\.',
+            '10\.77\.0\.',
+            'staff\.wvn\.sc',
+            'StarCitizenRigSuite',
+            'SonarStar',
+            'SortieDVR',
+            'Pixel 9 Pro',
+            'SHOCKDIV'
+          ) -join '|'
+
+          $targets = @(
+            Get-ChildItem -Path 'crates', 'packaging' -Recurse -File -ErrorAction SilentlyContinue |
+              Where-Object { $_.Extension -in '.rs', '.toml', '.md', '.yml', '.yaml', '.manifest', '.json' }
+            Get-ChildItem -Path '.' -File |
+              Where-Object { $_.Extension -in '.md', '.toml' }
+          )
+
+          $hits = $targets | Select-String -Pattern $pattern -CaseSensitive:$false
+          if ($hits) {
+            Write-Host '::error::Static hygiene scan found forbidden personal/internal references:'
+            $hits | ForEach-Object {
+              Write-Host ("{0}:{1}: {2}" -f $_.Path, $_.LineNumber, $_.Line.Trim())
+            }
+            exit 1
+          }
+          Write-Host 'Static hygiene scan passed.'

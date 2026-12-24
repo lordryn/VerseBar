@@ -1,0 +1,13 @@
+/target/
+/artifacts/
+**/bin/
+**/obj/
+*.user
+*.dpapi
+*.pfx
+*.pem
+*.key
+auth_secret.json
+*.log
+Staging/
+*.tmp

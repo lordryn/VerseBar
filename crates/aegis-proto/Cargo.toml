@@ -1,0 +1,10 @@
+[package]
+name = "aegis-proto"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bytes.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true }

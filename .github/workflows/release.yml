@@ -1,0 +1,102 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release-windows:
+    name: Build, Package & Release (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Derive SemVer pack version
+        id: version
+        shell: pwsh
+        run: |
+          $raw = "${{ github.ref_name }}"
+          $semver = $raw -replace '^v', ''
+          if ([string]::IsNullOrWhiteSpace($semver)) {
+            throw "Unable to derive SemVer version from tag '$raw'"
+          }
+          "pack_version=$semver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Release tag: $raw -> Velopack packVersion: $semver"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary (x86_64-pc-windows-msvc)
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc -p aegis-app
+
+      - name: Stage release payload
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist, releases | Out-Null
+          Copy-Item -Path 'target/x86_64-pc-windows-msvc/release/versebar.exe' -Destination 'dist/versebar.exe' -Force
+
+      # SignPath Foundation OSS Authenticode signing (uncomment once enrolled — see packaging/VELOPACK_SIGNPATH.md)
+      # - name: Upload unsigned artifact for SignPath
+      #   uses: actions/upload-artifact@v4
+      #   with:
+      #     name: versebar-unsigned
+      #     path: dist/versebar.exe
+      #
+      # - name: Submit signing request to SignPath Foundation
+      #   uses: signpath/github-action-submit-signing-request@v2
+      #   with:
+      #     api-token: '${{ secrets.SIGNPATH_API_TOKEN }}'
+      #     organization-id: '${{ vars.SIGNPATH_ORGANIZATION_ID }}'
+      #     project-slug: 'versebar'
+      #     signing-policy-slug: 'release-signing'
+      #     artifact-configuration-slug: 'exe'
+      #     github-artifact-name: 'versebar-unsigned'
+      #     wait-for-completion: true
+      #     output-artifact-directory: 'dist'
+
+      - name: Install Velopack CLI (vpk)
+        shell: pwsh
+        run: dotnet tool install -g vpk
+
+      - name: Package with Velopack
+        shell: pwsh
+        run: |
+          vpk pack `
+            --packId VerseBar `
+            --packVersion "${{ steps.version.outputs.pack_version }}" `
+            --packDir dist `
+            --mainExe versebar.exe `
+            --outputDir releases
+
+      - name: Copy standalone binary into releases and generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          Copy-Item -Path 'dist/versebar.exe' -Destination 'releases/versebar.exe' -Force
+          $checksumLines = Get-ChildItem -Path 'releases' -File |
+            Where-Object { $_.Name -ne 'SHA256SUMS.txt' } |
+            Sort-Object Name |
+            ForEach-Object {
+              $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              "$hash  $($_.Name)"
+            }
+          Set-Content -Path 'releases/SHA256SUMS.txt' -Value $checksumLines -Encoding ascii
+          Get-Content 'releases/SHA256SUMS.txt'
+
+      - name: Upload assets to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: releases/*
+          generate_release_notes: true
