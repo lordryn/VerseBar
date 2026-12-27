@@ -1639,11 +1639,13 @@ impl AegisCockpitApp {
         let left_title = format!("AegisHUD:{}:L", panel.id);
         let right_title = format!("AegisHUD:{}:R", panel.id);
         let center_title = format!("AegisHUD:{}:C", panel.id);
+        let qt_title = format!("AegisHUD:{}:Q", panel.id);
 
         if !hud_renderer::panel_has_active_content(&self.ctx, panel, is_edit) {
             self.overlay_hwnd_cache.remove(&left_title);
             self.overlay_hwnd_cache.remove(&right_title);
             self.overlay_hwnd_cache.remove(&center_title);
+            self.overlay_hwnd_cache.remove(&qt_title);
             return;
         }
 
@@ -1653,11 +1655,11 @@ impl AegisCockpitApp {
             .clamp(240.0, (mon_w - wing_w * 2.0 - 24.0).max(240.0));
 
         let glass_alpha = if is_edit {
-            226
+            234
         } else {
-            ((panel.opacity.clamp(0.30, 1.0) * 0.78) * 255.0)
+            ((panel.opacity.clamp(0.30, 1.0) * 0.86) * 255.0)
                 .round()
-                .clamp(68.0, 212.0) as u8
+                .clamp(92.0, 226.0) as u8
         };
 
         let left_key = format!("{}:L", panel.id);
@@ -1817,7 +1819,6 @@ impl AegisCockpitApp {
         }
 
         // OPTIONAL BOTTOM-CENTER QUANTUM JUMP BAR (destination, ETA, travel progress)
-        let qt_title = format!("AegisHUD:{}:Q", panel.id);
         let qt_key = format!("{}:Q", panel.id);
         let sc5_qt = self.ctx.sc_intel.sc5_telemetry.latest_frame();
         if sc5_qt.quantum_state == "TRAVELING" {

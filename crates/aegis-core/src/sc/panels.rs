@@ -826,6 +826,18 @@ impl ScHudPanelStore {
         true
     }
 
+    pub fn update_panel_auto_hide(&self, id: &str, auto_hide_when_idle: bool) -> bool {
+        let Ok(mut g) = self.inner.lock() else {
+            return false;
+        };
+        let Some(p) = g.panels.iter_mut().find(|p| p.id == id) else {
+            return false;
+        };
+        p.auto_hide_when_idle = auto_hide_when_idle;
+        self.save_locked(&g);
+        true
+    }
+
     pub fn swap_panel_widget(
         &self,
         id: &str,
@@ -1034,6 +1046,12 @@ mod tests {
         assert_eq!(updated.offset_x, -12.0);
         assert_eq!(updated.offset_y, 24.0);
         assert_eq!(updated.width, 240.0);
+
+        assert!(updated.auto_hide_when_idle);
+        assert!(store.update_panel_auto_hide(&adv.id, false));
+        assert!(!store.get_panel(&adv.id).unwrap().auto_hide_when_idle);
+        assert!(store.update_panel_auto_hide(&adv.id, true));
+        assert!(store.get_panel(&adv.id).unwrap().auto_hide_when_idle);
 
         let _ = fs::remove_file(&tmp);
     }

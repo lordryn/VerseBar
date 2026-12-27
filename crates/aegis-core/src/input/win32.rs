@@ -35,10 +35,11 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow,
     GetLayeredWindowAttributes, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, SetCursorPos,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE,
-    GWL_STYLE, HWND_TOPMOST, LWA_ALPHA, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    SendMessageTimeoutW, SetCursorPos, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, LWA_ALPHA,
+    SMTO_ABORTIFHUNG, SMTO_BLOCK, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WM_NULL,
 };
 
 pub const WS_CHILD_BITS: isize = 0x4000_0000;
@@ -600,6 +601,28 @@ pub fn capture_external_foreground_window() -> isize {
     }
 }
 
+unsafe fn is_window_responsive(hwnd: HWND) -> bool {
+    if hwnd.is_null() || IsWindow(hwnd) == 0 {
+        return false;
+    }
+    if IsHungAppWindow(hwnd) != 0 {
+        return false;
+    }
+    // Probe with a short WM_NULL timeout so threads blocked in ProcessWait (such as
+    // StarCitizen_Launcher.exe waiting on StarCitizen.exe) never deadlock our UI
+    // thread via AttachThreadInput or synchronous SendMessage.
+    let mut result = 0usize;
+    SendMessageTimeoutW(
+        hwnd,
+        WM_NULL,
+        0,
+        0,
+        SMTO_ABORTIFHUNG | SMTO_BLOCK,
+        50,
+        &mut result,
+    ) != 0
+}
+
 pub fn force_activate_window(target_hwnd: isize) {
     if target_hwnd == 0 {
         return;
@@ -618,7 +641,8 @@ pub fn force_activate_window(target_hwnd: isize) {
 
         let cur_fg = GetForegroundWindow();
         let cur_thread = GetCurrentThreadId();
-        let fg_thread = if !cur_fg.is_null() {
+        let fg_responsive = !cur_fg.is_null() && is_window_responsive(cur_fg);
+        let fg_thread = if fg_responsive {
             GetWindowThreadProcessId(cur_fg, ptr::null_mut())
         } else {
             0
@@ -677,6 +701,9 @@ pub fn restore_external_foreground_window() {
             if cur_pid != 0 && cur_pid != std::process::id() {
                 return;
             }
+        }
+        if !is_window_responsive(h) {
+            return;
         }
         let cur_thread = GetCurrentThreadId();
         let target_thread = GetWindowThreadProcessId(h, ptr::null_mut());

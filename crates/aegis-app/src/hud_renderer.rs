@@ -76,8 +76,9 @@ fn widget_has_live_data(ctx: &AegisRuntimeContext, widget: &str) -> bool {
                 || !ctx.sc_intel.tailer.get_active_proximity_ships().is_empty()
         }
         HUD_KILL_FEED => !ctx.sc_intel.get_filtered_kills(true).is_empty(),
-        HUD_SHIP_SHIELDS | HUD_SHIELDS_ONLY | HUD_FLIGHT_QUANTUM | HUD_ADVANCED_FLIGHT
-        | HUD_WEAPONS_CM | HUD_SUBSYSTEM_POWER => {
+        HUD_ADVANCED_FLIGHT => sc5.is_in_pilot_or_turret_seat(),
+        HUD_SHIP_SHIELDS | HUD_SHIELDS_ONLY | HUD_FLIGHT_QUANTUM | HUD_WEAPONS_CM
+        | HUD_SUBSYSTEM_POWER => {
             (sc5.is_connected && sc5.has_vehicle) || !ctx.sc_intel.tailer.local_ship().is_empty()
         }
         HUD_QUANTUM_ONLY => {

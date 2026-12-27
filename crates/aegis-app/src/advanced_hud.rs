@@ -43,17 +43,64 @@ fn mode_accent(sc5: &Sc5LiveTelemetryFrame, fallback_hex: &str) -> Color32 {
     }
 }
 
+/// Smooth high-visibility blink pulse (`0.0..=1.0`) at `hz` cycles/sec.
+/// Requests a repaint while active so transitions animate smoothly.
+fn flash_pulse(ui: &Ui, hz: f64) -> f32 {
+    let t = ui.input(|i| i.time);
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(50));
+    ((t * hz * std::f64::consts::TAU).sin() * 0.5 + 0.5) as f32
+}
+
+fn is_transition_state(state: &str) -> bool {
+    matches!(
+        state,
+        "DEPLOYING"
+            | "RETRACTING"
+            | "OPENING"
+            | "CLOSING"
+            | "LOCKING"
+            | "UNLOCKING"
+            | "ALIGNING"
+            | "TRANSITIONING"
+            | "EXTENDING"
+    )
+}
+
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| ((x as f32) + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgba_unmultiplied(
+        mix(a.r(), b.r()),
+        mix(a.g(), b.g()),
+        mix(a.b(), b.b()),
+        mix(a.a(), b.a()),
+    )
+}
+
+fn format_altitude_value(meters: f64) -> String {
+    if !meters.is_finite() {
+        return "--".to_string();
+    }
+    let abs = meters.abs();
+    if abs >= 10_000.0 {
+        format!("{:.1} km", meters / 1_000.0)
+    } else {
+        format!("{:.0} m", meters)
+    }
+}
+
 fn draw_bracket_chrome(ui: &Ui, rect: Rect, accent: Color32, spine_on_right: bool, is_edit: bool) {
     let p = ui.painter();
     let spine_col = if is_edit {
         ACCENT_CYAN
     } else {
-        accent.gamma_multiply(0.88)
+        accent.gamma_multiply(0.95)
     };
-    let tick_col = accent.gamma_multiply(0.42);
+    let tick_col = accent.gamma_multiply(0.55);
     let chamfer = 9.0_f32;
-    let stroke = Stroke::new(1.8_f32, spine_col);
-    let thin = Stroke::new(1.0_f32, tick_col);
+    let stroke = Stroke::new(2.1_f32, spine_col);
+    let thin = Stroke::new(1.1_f32, tick_col);
 
     if spine_on_right {
         // Left wing: vertical `]` bracket spine facing center crosshair
@@ -109,32 +156,32 @@ fn draw_slim_gauge(ui: &mut Ui, label: &str, pct: f64, color: Color32, warn: boo
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         ui.add_sized(
-            [32.0, 12.0],
+            [36.0, 14.0],
             egui::Label::new(
                 RichText::new(label)
-                    .font(FontId::monospace(8.5))
+                    .font(FontId::monospace(9.5))
                     .strong()
-                    .color(TEXT_MUTED),
+                    .color(TEXT_SECONDARY),
             ),
         );
-        let bar_w = (ui.available_width() - 40.0).max(48.0);
-        let (r, _) = ui.allocate_exact_size(egui::vec2(bar_w, 6.0), Sense::hover());
+        let bar_w = (ui.available_width() - 44.0).max(48.0);
+        let (r, _) = ui.allocate_exact_size(egui::vec2(bar_w, 7.5), Sense::hover());
         let p = ui.painter();
-        p.rect_filled(r, Rounding::same(1.5), Color32::from_rgba_unmultiplied(0x1E, 0x2E, 0x4A, 150));
+        p.rect_filled(r, Rounding::same(1.5), Color32::from_rgba_unmultiplied(0x1E, 0x2E, 0x4A, 175));
         let fill_w = (r.width() * (clamped as f32 / 100.0)).clamp(0.0, r.width());
         if fill_w > 0.5 {
             let fr = Rect::from_min_size(r.min, egui::vec2(fill_w, r.height()));
             p.rect_filled(fr, Rounding::same(1.5), color);
             let pip = Rect::from_min_size(
-                Pos2::new((fr.right() - 2.0).max(fr.left()), fr.top() - 1.0),
-                egui::vec2(2.0, r.height() + 2.0),
+                Pos2::new((fr.right() - 2.2).max(fr.left()), fr.top() - 1.0),
+                egui::vec2(2.2, r.height() + 2.0),
             );
-            p.rect_filled(pip, Rounding::same(0.5), Color32::WHITE.gamma_multiply(0.85));
+            p.rect_filled(pip, Rounding::same(0.5), Color32::WHITE.gamma_multiply(0.92));
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
                 RichText::new(format!("{:.0}%", clamped))
-                    .font(FontId::monospace(8.8))
+                    .font(FontId::monospace(10.0))
                     .strong()
                     .color(val_col),
             );
@@ -145,30 +192,30 @@ fn draw_slim_gauge(ui: &mut Ui, label: &str, pct: f64, color: Color32, warn: boo
 fn draw_micro_pill(ui: &mut Ui, label: &str, state: Option<bool>, active_col: Color32) {
     let (bg, bd, fg) = match state {
         Some(true) => (
-            active_col.gamma_multiply(0.24),
-            active_col.gamma_multiply(0.9),
+            active_col.gamma_multiply(0.28),
+            active_col.gamma_multiply(0.95),
             active_col,
         ),
         Some(false) => (
-            Color32::from_rgba_unmultiplied(0x0E, 0x16, 0x26, 130),
-            Color32::from_rgba_unmultiplied(0x33, 0x41, 0x55, 160),
-            TEXT_MUTED,
+            Color32::from_rgba_unmultiplied(0x11, 0x1A, 0x2C, 160),
+            Color32::from_rgba_unmultiplied(0x47, 0x55, 0x69, 185),
+            Color32::from_rgb(0x94, 0xA3, 0xB8),
         ),
         None => (
-            Color32::from_rgba_unmultiplied(0x0B, 0x10, 0x1C, 90),
-            Color32::from_rgba_unmultiplied(0x1E, 0x29, 0x3B, 110),
-            Color32::from_rgb(0x47, 0x55, 0x69),
+            Color32::from_rgba_unmultiplied(0x0B, 0x10, 0x1C, 110),
+            Color32::from_rgba_unmultiplied(0x27, 0x34, 0x49, 130),
+            Color32::from_rgb(0x64, 0x74, 0x8B),
         ),
     };
     egui::Frame::none()
         .fill(bg)
-        .stroke(Stroke::new(0.9_f32, bd))
+        .stroke(Stroke::new(1.0_f32, bd))
         .rounding(Rounding::same(2.0))
-        .inner_margin(egui::Margin::symmetric(4.0, 1.0))
+        .inner_margin(egui::Margin::symmetric(4.5, 1.5))
         .show(ui, |ui| {
             ui.label(
                 RichText::new(label)
-                    .font(FontId::monospace(7.8))
+                    .font(FontId::monospace(8.8))
                     .strong()
                     .color(fg),
             );
@@ -295,6 +342,40 @@ fn render_edit_controls(
             .update_panel_opacity(&panel.id, op_pct as f64 / 100.0);
     }
 
+    // Visibility mode toggle: Auto (pilot/turret only) vs Always On
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
+        let auto_on = panel.auto_hide_when_idle;
+        let auto_txt = RichText::new("AUTO (PILOT/TURRET)")
+            .font(FontId::monospace(8.2))
+            .strong()
+            .color(if auto_on { ACCENT_CYAN } else { TEXT_MUTED });
+        if ui
+            .selectable_label(auto_on, auto_txt)
+            .on_hover_text("Show Advanced HUD MFDs when seated in a pilot or turret seat")
+            .clicked()
+            && !auto_on
+        {
+            ctx.sc_intel
+                .hud_panel_store
+                .update_panel_auto_hide(&panel.id, true);
+        }
+        let always_txt = RichText::new("ALWAYS ON")
+            .font(FontId::monospace(8.2))
+            .strong()
+            .color(if !auto_on { ACCENT_CYAN } else { TEXT_MUTED });
+        if ui
+            .selectable_label(!auto_on, always_txt)
+            .on_hover_text("Keep Advanced HUD MFDs visible even outside a pilot or turret seat")
+            .clicked()
+            && auto_on
+        {
+            ctx.sc_intel
+                .hud_panel_store
+                .update_panel_auto_hide(&panel.id, false);
+        }
+    });
+
     // Section toggles so the user can disable anything they don't want on screen
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(3.0, 2.0);
@@ -376,35 +457,46 @@ pub fn render_advanced_hud_left_wing(
                 ui.spacing_mut().item_spacing.x = 5.0;
                 ui.label(
                     RichText::new(format!("{:.0}", sc5.speed_mps))
-                        .font(FontId::monospace(24.0))
+                        .font(FontId::monospace(26.0))
                         .strong()
                         .color(speed_col),
                 );
                 ui.label(
                     RichText::new("m/s")
-                        .font(FontId::monospace(10.0))
-                        .color(TEXT_MUTED),
+                        .font(FontId::monospace(11.0))
+                        .strong()
+                        .color(TEXT_SECONDARY),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let badge_col = if sc5.master_mode_spooled {
+                        lerp_color(speed_col, Color32::WHITE, flash_pulse(ui, 2.4))
+                    } else {
+                        speed_col
+                    };
                     ui.label(
-                        RichText::new(format!("[{}]", sc5.master_mode))
-                            .font(FontId::monospace(8.5))
-                            .strong()
-                            .color(speed_col.gamma_multiply(0.85)),
+                        RichText::new(format!(
+                            "[{}]{}",
+                            sc5.master_mode,
+                            if sc5.master_mode_spooled { "*" } else { "" }
+                        ))
+                        .font(FontId::monospace(9.5))
+                        .strong()
+                        .color(badge_col),
                     );
                 });
             });
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(format!("{:.0} km/h", sc5.speed_kmh))
-                        .font(FontId::monospace(9.0))
-                        .color(TEXT_SECONDARY),
+                        .font(FontId::monospace(10.2))
+                        .color(TEXT_PRIMARY),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         RichText::new(format!("ACC {:>+.1} m/s²", acc_val))
-                            .font(FontId::monospace(8.6))
-                            .color(acc_col),
+                            .font(FontId::monospace(9.8))
+                            .strong()
+                            .color(if acc_val.abs() >= 0.5 { acc_col } else { TEXT_SECONDARY }),
                     );
                 });
             });
@@ -418,11 +510,11 @@ pub fn render_advanced_hud_left_wing(
                 draw_slim_gauge(ui, "H2", h2, ACCENT_SKY, h2 <= 15.0);
                 draw_slim_gauge(ui, "Q-FL", qf, accent, qf <= 15.0);
                 let bst_col = if sc5.boost_critical {
-                    ACCENT_CRIMSON
+                    lerp_color(ACCENT_CRIMSON, ACCENT_CRIMSON_LIGHT, flash_pulse(ui, 2.8))
                 } else if sc5.boost_engaged || sc5.boost_output > 0.05 {
                     ACCENT_AMBER_LIGHT
                 } else {
-                    ACCENT_AMBER.gamma_multiply(0.8)
+                    ACCENT_AMBER.gamma_multiply(0.9)
                 };
                 draw_slim_gauge(ui, "BST", bst, bst_col, sc5.boost_critical);
             }
@@ -455,55 +547,101 @@ pub fn render_advanced_hud_left_wing(
                     });
             }
 
-            // Ship Mechanical / Access State Strip
+            // Ship Mechanical / Access State Strip (flashes during transition phases)
             if cfg.show_ship_state {
-                ui.add_space(1.0);
-                let gear_on = sc5.gear_state == "DOWN";
-                let vtol_on = sc5.vtol_state == "DOWN" || sc5.vtol_state == "ENGAGED" || sc5.vtol_state == "ACTIVE";
-                let locked = sc5.door_lock_state == "LOCKED";
-                let open = sc5.door_open_state == "OPEN";
+                ui.add_space(2.0);
+                let gear_st = sc5.gear_state.as_str();
+                let vtol_st = sc5.vtol_state.as_str();
+                let door_st = sc5.door_open_state.as_str();
+                let lock_st = sc5.door_lock_state.as_str();
+                let xf_st = sc5.transformation_state.as_str();
+
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
-                    let chip = |ui: &mut Ui, lbl: &str, val: &str, col: Color32| {
-                        ui.label(
-                            RichText::new(format!("{}:{}", lbl, val))
-                                .font(FontId::monospace(7.8))
-                                .strong()
-                                .color(col),
-                        );
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.5);
+                    let chip = |ui: &mut Ui, lbl: &str, val: &str, base_col: Color32, flashing: bool| {
+                        let (fg, bg, bd) = if flashing {
+                            let pulse = flash_pulse(ui, 2.6);
+                            let lit = lerp_color(base_col, Color32::WHITE, pulse * 0.55);
+                            (
+                                lit,
+                                base_col.gamma_multiply(0.14 + 0.36 * pulse),
+                                base_col.gamma_multiply(0.45 + 0.55 * pulse),
+                            )
+                        } else if base_col == TEXT_MUTED {
+                            (
+                                Color32::from_rgb(0x94, 0xA3, 0xB8),
+                                Color32::from_rgba_unmultiplied(0x11, 0x1A, 0x2C, 130),
+                                Color32::from_rgba_unmultiplied(0x33, 0x41, 0x55, 160),
+                            )
+                        } else {
+                            (
+                                base_col,
+                                base_col.gamma_multiply(0.20),
+                                base_col.gamma_multiply(0.75),
+                            )
+                        };
+                        egui::Frame::none()
+                            .fill(bg)
+                            .stroke(Stroke::new(0.95_f32, bd))
+                            .rounding(Rounding::same(2.0))
+                            .inner_margin(egui::Margin::symmetric(4.0, 1.5))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!("{}:{}", lbl, val))
+                                        .font(FontId::monospace(9.0))
+                                        .strong()
+                                        .color(fg),
+                                );
+                            });
                     };
-                    chip(
-                        ui,
-                        "GR",
-                        if gear_on { "DN" } else { "UP" },
-                        if gear_on { ACCENT_AMBER_LIGHT } else { TEXT_MUTED },
-                    );
-                    chip(
-                        ui,
-                        "VT",
-                        if vtol_on { "ON" } else { "OF" },
-                        if vtol_on { ACCENT_CYAN } else { TEXT_MUTED },
-                    );
+
+                    let (gr_val, gr_col, gr_flash) = match gear_st {
+                        "DEPLOYING" => ("DEP", ACCENT_AMBER_LIGHT, true),
+                        "RETRACTING" => ("RET", ACCENT_CYAN, true),
+                        "DOWN" => ("DN", ACCENT_AMBER_LIGHT, false),
+                        _ => ("UP", TEXT_MUTED, false),
+                    };
+                    chip(ui, "GR", gr_val, gr_col, gr_flash);
+
+                    let (vt_val, vt_col, vt_flash) = match vtol_st {
+                        "DEPLOYING" => ("DEP", ACCENT_CYAN, true),
+                        "RETRACTING" => ("RET", ACCENT_CYAN, true),
+                        "DOWN" | "ENGAGED" | "ACTIVE" => ("ON", ACCENT_CYAN, false),
+                        _ => ("OF", TEXT_MUTED, false),
+                    };
+                    chip(ui, "VT", vt_val, vt_col, vt_flash);
+
                     chip(
                         ui,
                         "LT",
                         if sc5.lights_enabled { "ON" } else { "OF" },
                         if sc5.lights_enabled { ACCENT_AMBER_LIGHT } else { TEXT_MUTED },
+                        false,
                     );
-                    chip(
-                        ui,
-                        "DR",
-                        if open { "OP" } else { "CL" },
-                        if open { ACCENT_AMBER_LIGHT } else { TEXT_MUTED },
-                    );
-                    chip(
-                        ui,
-                        "LK",
-                        if locked { "LK" } else { "UL" },
-                        if locked { ACCENT_EMERALD_LIGHT } else { TEXT_MUTED },
-                    );
-                    if sc5.transformation_state != "—" && !sc5.transformation_state.is_empty() {
-                        chip(ui, "XF", &sc5.transformation_state[..sc5.transformation_state.len().min(3)], accent);
+
+                    let (dr_val, dr_col, dr_flash) = match door_st {
+                        "OPENING" => ("OPN", ACCENT_AMBER_LIGHT, true),
+                        "CLOSING" => ("CLS", ACCENT_AMBER_LIGHT, true),
+                        "OPEN" => ("OP", ACCENT_AMBER_LIGHT, false),
+                        _ => ("CL", TEXT_MUTED, false),
+                    };
+                    chip(ui, "DR", dr_val, dr_col, dr_flash);
+
+                    let (lk_val, lk_col, lk_flash) = match lock_st {
+                        "LOCKING" => ("LCK", ACCENT_EMERALD_LIGHT, true),
+                        "UNLOCKING" => ("ULK", ACCENT_AMBER_LIGHT, true),
+                        "LOCKED" => ("LK", ACCENT_EMERALD_LIGHT, false),
+                        _ => ("UL", TEXT_MUTED, false),
+                    };
+                    chip(ui, "LK", lk_val, lk_col, lk_flash);
+
+                    if xf_st != "—" && !xf_st.is_empty() {
+                        let xf_short = match xf_st {
+                            "DEPLOYING" => "DEP",
+                            "RETRACTING" => "RET",
+                            other => &other[..other.len().min(3)],
+                        };
+                        chip(ui, "XF", xf_short, accent, is_transition_state(xf_st));
                     }
                 });
             }
@@ -563,10 +701,19 @@ pub fn render_advanced_hud_right_wing(
             } else {
                 accent
             };
-            let alt_lbl = match (sc5.radar_altitude_meters, sc5.altitude_meters) {
-                (Some(r), _) => format!("R-ALT {:.0}m", r),
-                (None, Some(a)) => format!("MSL {:.0}m", a),
-                (None, None) => "SPACE".to_string(),
+            let (alt_tag, alt_val, alt_col) = match (sc5.radar_altitude_meters, sc5.altitude_meters) {
+                (Some(r), _) => {
+                    let c = if r <= 20.0 {
+                        ACCENT_CRIMSON_LIGHT
+                    } else if r <= 75.0 {
+                        ACCENT_AMBER_LIGHT
+                    } else {
+                        TEXT_PRIMARY
+                    };
+                    ("R-ALT", format_altitude_value(r), c)
+                }
+                (None, Some(a)) => ("MSL", format_altitude_value(a), TEXT_PRIMARY),
+                (None, None) => ("ALT", "SPACE".to_string(), TEXT_SECONDARY),
             };
             let vs_val = if sc5.vertical_speed_mps.abs() < 0.5 { 0.0 } else { sc5.vertical_speed_mps };
             let vs_col = if vs_val >= 0.5 {
@@ -583,42 +730,51 @@ pub fn render_advanced_hud_right_wing(
                 ui.spacing_mut().item_spacing.x = 5.0;
                 ui.label(
                     RichText::new(format!("{:.1}", g_cur))
-                        .font(FontId::monospace(24.0))
+                        .font(FontId::monospace(26.0))
                         .strong()
                         .color(g_col),
                 );
                 ui.label(
                     RichText::new("G")
-                        .font(FontId::monospace(10.0))
+                        .font(FontId::monospace(11.0))
                         .strong()
                         .color(g_col),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         RichText::new(format!("PK {:.1}G", g_max))
-                            .font(FontId::monospace(8.5))
-                            .color(TEXT_MUTED),
+                            .font(FontId::monospace(9.5))
+                            .color(TEXT_SECONDARY),
                     );
                     if sc5.atmospheric_density > 0.01 {
                         ui.label(
                             RichText::new(format!("ATMO {:.2}", sc5.atmospheric_density))
-                                .font(FontId::monospace(8.0))
+                                .font(FontId::monospace(9.2))
                                 .color(TEXT_SECONDARY),
                         );
                     }
                 });
             });
+            // Prominent Elevation / Altitude & Vertical Speed block
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
                 ui.label(
-                    RichText::new(alt_lbl)
-                        .font(FontId::monospace(9.2))
+                    RichText::new(alt_tag)
+                        .font(FontId::monospace(9.5))
                         .strong()
-                        .color(TEXT_PRIMARY),
+                        .color(accent),
+                );
+                ui.label(
+                    RichText::new(alt_val)
+                        .font(FontId::monospace(15.5))
+                        .strong()
+                        .color(alt_col),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
-                        RichText::new(format!("VS {:>+.0} m/s", vs_val))
-                            .font(FontId::monospace(8.8))
+                        RichText::new(format!("VS {:>+.0}", vs_val))
+                            .font(FontId::monospace(10.2))
+                            .strong()
                             .color(vs_col),
                     );
                 });
@@ -652,10 +808,15 @@ pub fn render_advanced_hud_right_wing(
                                 (format!("{}:{:.0}", lbl, v), c)
                             };
                             ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = egui::vec2(5.0, 1.0);
+                                ui.spacing_mut().item_spacing = egui::vec2(5.5, 1.5);
                                 for (idx, lbl) in [(0, "F"), (1, "A"), (2, "P"), (3, "S")] {
                                     let (txt, c) = fmt(idx, lbl);
-                                    ui.label(RichText::new(txt).font(FontId::monospace(7.8)).color(c));
+                                    ui.label(
+                                        RichText::new(txt)
+                                            .font(FontId::monospace(9.2))
+                                            .strong()
+                                            .color(c),
+                                    );
                                 }
                             });
                         }
@@ -681,14 +842,14 @@ pub fn render_advanced_hud_right_wing(
                             if sc5.use_lag_pips { "LAG" } else { "LD" },
                             if sc5.gimbals_locked { "LCK" } else { "GMB" },
                         ))
-                        .font(FontId::monospace(8.4))
+                        .font(FontId::monospace(9.8))
                         .strong()
                         .color(TEXT_PRIMARY),
                     );
                     if sc5.staggered_fire {
                         ui.label(
                             RichText::new("STG")
-                                .font(FontId::monospace(7.8))
+                                .font(FontId::monospace(9.0))
                                 .strong()
                                 .color(ACCENT_AMBER_LIGHT),
                         );
@@ -698,13 +859,13 @@ pub fn render_advanced_hud_right_wing(
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.label(
                         RichText::new(format!("{} DCY {:>2}", ph::FLAME, sc5.decoy_count))
-                            .font(FontId::monospace(9.0))
+                            .font(FontId::monospace(10.2))
                             .strong()
                             .color(dec_col),
                     );
                     ui.label(
                         RichText::new(format!("{} NS {:>2}", ph::CIRCLE_DASHED, sc5.noise_count))
-                            .font(FontId::monospace(9.0))
+                            .font(FontId::monospace(10.2))
                             .strong()
                             .color(ACCENT_SKY),
                     );
@@ -732,36 +893,39 @@ pub fn render_advanced_hud_right_wing(
                         for (i, (k, lbl)) in KEYS.iter().enumerate() {
                             let st = sc5.annunciators.get(*k).map(String::as_str).unwrap_or("—");
                             let (bg, bd, fg) = match st {
-                                "CRIT" => (
-                                    ACCENT_CRIMSON.gamma_multiply(0.32),
-                                    ACCENT_CRIMSON,
-                                    Color32::WHITE,
-                                ),
+                                "CRIT" => {
+                                    let pulse = flash_pulse(ui, 3.0);
+                                    (
+                                        ACCENT_CRIMSON.gamma_multiply(0.20 + 0.42 * pulse),
+                                        lerp_color(ACCENT_CRIMSON, Color32::WHITE, pulse * 0.45),
+                                        Color32::WHITE,
+                                    )
+                                }
                                 "WARN" => (
-                                    ACCENT_AMBER.gamma_multiply(0.28),
+                                    ACCENT_AMBER.gamma_multiply(0.32),
                                     ACCENT_AMBER,
                                     ACCENT_AMBER_LIGHT,
                                 ),
                                 "NOMINAL" => (
-                                    Color32::from_rgba_unmultiplied(0x0B, 0x16, 0x24, 120),
-                                    Color32::from_rgba_unmultiplied(0x1E, 0x2E, 0x4A, 120),
-                                    Color32::from_rgb(0x47, 0x55, 0x69),
+                                    Color32::from_rgba_unmultiplied(0x0D, 0x1B, 0x2C, 155),
+                                    Color32::from_rgba_unmultiplied(0x28, 0x3C, 0x5E, 165),
+                                    Color32::from_rgb(0x7C, 0x93, 0xB0),
                                 ),
                                 _ => (
-                                    Color32::from_rgba_unmultiplied(0x08, 0x0C, 0x14, 90),
-                                    Color32::from_rgba_unmultiplied(0x18, 0x22, 0x33, 90),
-                                    Color32::from_rgb(0x33, 0x41, 0x55),
+                                    Color32::from_rgba_unmultiplied(0x0A, 0x10, 0x1B, 115),
+                                    Color32::from_rgba_unmultiplied(0x22, 0x30, 0x45, 130),
+                                    Color32::from_rgb(0x52, 0x62, 0x7A),
                                 ),
                             };
                             egui::Frame::none()
                                 .fill(bg)
-                                .stroke(Stroke::new(0.8_f32, bd))
+                                .stroke(Stroke::new(0.95_f32, bd))
                                 .rounding(Rounding::same(1.5))
-                                .inner_margin(egui::Margin::symmetric(4.0, 1.0))
+                                .inner_margin(egui::Margin::symmetric(4.5, 1.5))
                                 .show(ui, |ui| {
                                     ui.label(
                                         RichText::new(*lbl)
-                                            .font(FontId::monospace(7.5))
+                                            .font(FontId::monospace(8.8))
                                             .strong()
                                             .color(fg),
                                     );
@@ -806,7 +970,7 @@ pub fn render_advanced_hud_compass_ribbon(
 
             let hdg = sc5.heading_deg.unwrap_or(0.0).rem_euclid(360.0);
             let tape_w = ui.available_width();
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(tape_w, 22.0), Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(tape_w, 26.0), Sense::hover());
             let p = ui.painter();
             let cx = rect.center().x;
 
@@ -851,23 +1015,28 @@ pub fn render_advanced_hud_compass_ribbon(
                     other => format!("{:03}", other),
                 };
                 p.text(
-                    Pos2::new(x, rect.top() + 6.0),
+                    Pos2::new(x, rect.top() + 7.5),
                     Align2::CENTER_CENTER,
                     lbl,
-                    FontId::monospace(if is_major { 9.0 } else { 7.6 }),
-                    if is_major { TEXT_PRIMARY } else { TEXT_MUTED },
+                    FontId::monospace(if is_major { 10.5 } else { 8.8 }),
+                    if is_major { TEXT_PRIMARY } else { TEXT_SECONDARY },
                 );
             }
 
             // Mode badge + crisp digital heading readout centered over top edge
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    let mm_col = if sc5.master_mode == "NAV" {
+                    let base_mm_col = if sc5.master_mode == "NAV" {
                         ACCENT_SKY
                     } else if sc5.master_mode == "STEALTH" {
                         Color32::from_rgb(0xA7, 0x8B, 0xFA)
                     } else {
                         accent
+                    };
+                    let mm_col = if sc5.master_mode_spooled {
+                        lerp_color(base_mm_col, Color32::WHITE, flash_pulse(ui, 2.4))
+                    } else {
+                        base_mm_col
                     };
                     ui.label(
                         RichText::new(format!(
@@ -875,7 +1044,7 @@ pub fn render_advanced_hud_compass_ribbon(
                             sc5.master_mode,
                             if sc5.master_mode_spooled { "*" } else { "" }
                         ))
-                        .font(FontId::monospace(8.8))
+                        .font(FontId::monospace(10.0))
                         .strong()
                         .color(mm_col),
                     );
@@ -883,7 +1052,7 @@ pub fn render_advanced_hud_compass_ribbon(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         RichText::new(format!("HDG {:03.0}°", hdg))
-                            .font(FontId::monospace(9.0))
+                            .font(FontId::monospace(10.5))
                             .strong()
                             .color(accent),
                     );
@@ -955,28 +1124,37 @@ pub fn render_advanced_hud_quantum_bar(
             ui.spacing_mut().item_spacing.y = 4.0;
 
             ui.horizontal(|ui| {
+                let qt_col = match st {
+                    "ALIGNING" => lerp_color(accent, Color32::WHITE, flash_pulse(ui, 2.2) * 0.65),
+                    "COOLDOWN" => lerp_color(accent, Color32::WHITE, flash_pulse(ui, 1.2) * 0.35),
+                    _ => accent,
+                };
                 ui.label(
-                    RichText::new(format!("{} QT {}", ph::COMPASS, if st == "—" && is_edit_mode { "READY" } else { st }))
-                        .font(FontId::monospace(9.0))
-                        .strong()
-                        .color(accent),
+                    RichText::new(format!(
+                        "{} QT {}",
+                        ph::COMPASS,
+                        if st == "—" && is_edit_mode { "READY" } else { st }
+                    ))
+                    .font(FontId::monospace(10.0))
+                    .strong()
+                    .color(qt_col),
                 );
                 ui.label(
                     RichText::new(dest)
-                        .font(FontId::monospace(10.0))
+                        .font(FontId::monospace(11.5))
                         .strong()
                         .color(TEXT_PRIMARY),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         RichText::new(format!("ETA {}", eta))
-                            .font(FontId::monospace(9.4))
+                            .font(FontId::monospace(10.5))
                             .strong()
                             .color(accent),
                     );
                     ui.label(
                         RichText::new(format!("{}  ·", dist))
-                            .font(FontId::monospace(8.8))
+                            .font(FontId::monospace(9.8))
                             .color(TEXT_SECONDARY),
                     );
                 });
@@ -985,10 +1163,10 @@ pub fn render_advanced_hud_quantum_bar(
             // Luminous bottom progress bar with leading pip and % readout
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                let bar_w = (ui.available_width() - 38.0).max(120.0);
-                let (r, _) = ui.allocate_exact_size(egui::vec2(bar_w, 6.5), Sense::hover());
+                let bar_w = (ui.available_width() - 42.0).max(120.0);
+                let (r, _) = ui.allocate_exact_size(egui::vec2(bar_w, 8.0), Sense::hover());
                 let p = ui.painter();
-                p.rect_filled(r, Rounding::same(1.5), Color32::from_rgba_unmultiplied(0x1E, 0x2E, 0x4A, 165));
+                p.rect_filled(r, Rounding::same(1.5), Color32::from_rgba_unmultiplied(0x1E, 0x2E, 0x4A, 175));
                 let fill_w = (r.width() * (progress_pct as f32 / 100.0)).clamp(0.0, r.width());
                 if fill_w > 0.5 {
                     let fr = Rect::from_min_size(r.min, egui::vec2(fill_w, r.height()));
@@ -997,12 +1175,12 @@ pub fn render_advanced_hud_quantum_bar(
                         Pos2::new((fr.right() - 2.5).max(fr.left()), fr.top() - 1.0),
                         egui::vec2(2.5, r.height() + 2.0),
                     );
-                    p.rect_filled(pip, Rounding::same(0.5), Color32::WHITE.gamma_multiply(0.9));
+                    p.rect_filled(pip, Rounding::same(0.5), Color32::WHITE.gamma_multiply(0.92));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         RichText::new(format!("{:.0}%", progress_pct))
-                            .font(FontId::monospace(8.8))
+                            .font(FontId::monospace(10.0))
                             .strong()
                             .color(TEXT_PRIMARY),
                     );

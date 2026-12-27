@@ -229,6 +229,58 @@ pub struct Sc5LiveTelemetryFrame {
     pub event_names: Vec<String>,
 }
 
+impl Sc5LiveTelemetryFrame {
+    /// Returns `true` when the player is actively seated in a vehicle pilot seat.
+    #[allow(dead_code)]
+    pub fn is_in_pilot_seat(&self) -> bool {
+        if !self.is_connected || !self.has_vehicle {
+            return false;
+        }
+        if self.crew_role == "PILOT" {
+            return true;
+        }
+        if self.crew_role == "GUNNER" || self.crew_role == "CREW" {
+            return false;
+        }
+        // Fallback when SC5 omits crew_role: seated in a pilot seat (excluding copilot).
+        if self.locomotion == "SEATED" {
+            let seat = self.seat_name.to_ascii_lowercase();
+            return seat.contains("pilot")
+                && !seat.contains("copilot")
+                && !seat.contains("co-pilot")
+                && !seat.contains("co_pilot");
+        }
+        false
+    }
+
+    /// Returns `true` when the player is seated in a vehicle pilot or turret/gunner seat.
+    pub fn is_in_pilot_or_turret_seat(&self) -> bool {
+        if !self.is_connected || !self.has_vehicle {
+            return false;
+        }
+        if matches!(self.crew_role.as_str(), "PILOT" | "GUNNER") {
+            return true;
+        }
+        if self.operator_mode == "TURRET" {
+            return true;
+        }
+        if self.crew_role == "CREW" {
+            let seat = self.seat_name.to_ascii_lowercase();
+            return seat.contains("turret") || seat.contains("gunner");
+        }
+        if self.locomotion == "SEATED" {
+            let seat = self.seat_name.to_ascii_lowercase();
+            let is_pilot = seat.contains("pilot")
+                && !seat.contains("copilot")
+                && !seat.contains("co-pilot")
+                && !seat.contains("co_pilot");
+            let is_turret = seat.contains("turret") || seat.contains("gunner");
+            return is_pilot || is_turret;
+        }
+        false
+    }
+}
+
 impl Default for Sc5LiveTelemetryFrame {
     fn default() -> Self {
         Self {
@@ -1167,4 +1219,77 @@ fn round1(v: f64) -> f64 {
 
 fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_in_pilot_seat_checks_connection_vehicle_role_and_seat_name() {
+        let mut f = Sc5LiveTelemetryFrame::default();
+        assert!(!f.is_in_pilot_seat());
+
+        f.is_connected = true;
+        f.has_vehicle = true;
+        f.locomotion = "SEATED".to_string();
+        f.crew_role = "PILOT".to_string();
+        assert!(f.is_in_pilot_seat());
+
+        f.crew_role = "GUNNER".to_string();
+        f.seat_name = "Turret_Top".to_string();
+        assert!(!f.is_in_pilot_seat());
+
+        f.crew_role = "CREW".to_string();
+        f.seat_name = "Seat_CoPilot".to_string();
+        assert!(!f.is_in_pilot_seat());
+
+        // Fallback when crew_role is unset
+        f.crew_role = "—".to_string();
+        f.seat_name = "Seat_Pilot".to_string();
+        assert!(f.is_in_pilot_seat());
+
+        f.seat_name = "Seat_CoPilot".to_string();
+        assert!(!f.is_in_pilot_seat());
+
+        f.seat_name = "Seat_Co-Pilot".to_string();
+        assert!(!f.is_in_pilot_seat());
+
+        f.seat_name = "Seat_Pilot".to_string();
+        f.locomotion = "ON FOOT".to_string();
+        assert!(!f.is_in_pilot_seat());
+
+        f.locomotion = "SEATED".to_string();
+        f.has_vehicle = false;
+        assert!(!f.is_in_pilot_seat());
+    }
+
+    #[test]
+    fn is_in_pilot_or_turret_seat_includes_gunners_and_turret_mode() {
+        let mut f = Sc5LiveTelemetryFrame::default();
+        assert!(!f.is_in_pilot_or_turret_seat());
+
+        f.is_connected = true;
+        f.has_vehicle = true;
+        f.locomotion = "SEATED".to_string();
+
+        f.crew_role = "PILOT".to_string();
+        assert!(f.is_in_pilot_or_turret_seat());
+
+        f.crew_role = "GUNNER".to_string();
+        f.seat_name = "Turret_Top".to_string();
+        assert!(f.is_in_pilot_or_turret_seat());
+
+        f.crew_role = "CREW".to_string();
+        f.seat_name = "Seat_CoPilot".to_string();
+        f.operator_mode = "INACTIVE".to_string();
+        assert!(!f.is_in_pilot_or_turret_seat());
+
+        f.operator_mode = "TURRET".to_string();
+        assert!(f.is_in_pilot_or_turret_seat());
+
+        f.operator_mode = "INACTIVE".to_string();
+        f.seat_name = "Remote_Turret_L".to_string();
+        assert!(f.is_in_pilot_or_turret_seat());
+    }
 }
