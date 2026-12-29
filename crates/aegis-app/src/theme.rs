@@ -2,7 +2,12 @@
 //! and Precision Top Bar / HUD Vector UI Components (`ObsidianTheme`).
 
 use std::fs;
+use std::os::windows::process::CommandExt;
 use std::path::Path;
+use std::process::Command;
+
+use aegis_core::sc::rsi::{format_member_count, RsiOrgSummary};
+use aegis_core::security::dpapi::CREATE_NO_WINDOW_FLAG;
 
 use egui::{
     Color32, Context, FontData, FontDefinitions, FontFamily, FontId, Pos2, Response,
@@ -640,4 +645,94 @@ pub fn draw_telemetry_bar(ui: &mut Ui, label: &str, pct: f64, fill_color: Color3
                 .color(Color32::WHITE),
         );
     });
+}
+
+/// Safely opens an `http://` or `https://` URL in the default desktop browser without a console flash.
+pub fn open_external_url(url: &str) {
+    let trimmed = url.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let _ = Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", trimmed])
+            .creation_flags(CREATE_NO_WINDOW_FLAG)
+            .spawn();
+    }
+}
+
+/// Compact clickable chip button for inline sightings, kill logs, pilot links and RSI org badges.
+pub fn compact_link_chip(
+    ui: &mut Ui,
+    label: &str,
+    fg: Color32,
+    border: Color32,
+    bg: Color32,
+    tooltip: &str,
+) -> Response {
+    let clean = sanitize_legacy_icons(label);
+    let btn = egui::Button::new(RichText::new(clean).size(10.5).strong().color(fg))
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, border))
+        .rounding(Rounding::same(5.0))
+        .min_size(Vec2::new(0.0, 17.0));
+    let resp = ui
+        .scope(|ui| {
+            ui.spacing_mut().button_padding = Vec2::new(5.0, 1.5);
+            ui.add(btn)
+        })
+        .inner;
+    if !tooltip.is_empty() {
+        resp.on_hover_text(tooltip)
+    } else {
+        resp
+    }
+}
+
+/// Renders a clickable RSI organization chip (`[SID · N]`) that opens the RSI org page.
+pub fn render_org_link_chip(ui: &mut Ui, org: &RsiOrgSummary, show_name: bool) {
+    if org.redacted {
+        ui.label(RichText::new("[REDACTED]").size(10.5).color(TEXT_MUTED));
+        return;
+    }
+    let label = if show_name {
+        format!("{} {} {}", ph::USERS, org.detail_label(), ph::ARROW_SQUARE_OUT)
+    } else if org.members > 0 {
+        format!(
+            "[{} {} {}] {}",
+            org.sid,
+            ph::USERS,
+            format_member_count(org.members),
+            ph::ARROW_SQUARE_OUT
+        )
+    } else {
+        format!("[{}] {}", org.sid, ph::ARROW_SQUARE_OUT)
+    };
+    let mut tip_parts = Vec::new();
+    if !org.name.is_empty() && !org.name.eq_ignore_ascii_case(&org.sid) {
+        tip_parts.push(format!("[{}] {}", org.sid, org.name));
+    } else if !org.sid.is_empty() {
+        tip_parts.push(format!("[{}]", org.sid));
+    }
+    if !org.rank.is_empty() {
+        tip_parts.push(format!("Rank: {}", org.rank));
+    }
+    if org.members > 0 {
+        tip_parts.push(format!("{} members", format_member_count(org.members)));
+    }
+    if let Some(url) = org.effective_url() {
+        tip_parts.push(format!("Open {}", url));
+        let tip = tip_parts.join(" · ");
+        if compact_link_chip(
+            ui,
+            &label,
+            ACCENT_SKY,
+            BORDER_PILL,
+            Color32::from_rgb(0x0B, 0x18, 0x2D),
+            &tip,
+        )
+        .clicked()
+        {
+            open_external_url(&url);
+        }
+    } else {
+        ui.label(RichText::new(org.compact_chip_label()).size(10.5).color(TEXT_SECONDARY));
+    }
 }

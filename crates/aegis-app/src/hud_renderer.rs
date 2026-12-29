@@ -333,10 +333,32 @@ fn render_single_hud_widget(
                 } else {
                     format!(" [{}]", c.account_age)
                 };
+                let org_txt = {
+                    let mut chips = Vec::new();
+                    if let Some(ref m) = c.main_org {
+                        let lbl = m.compact_chip_label();
+                        if !lbl.is_empty() {
+                            chips.push(lbl);
+                        }
+                    }
+                    for a in c.affiliated_orgs.iter().take(2) {
+                        let lbl = a.compact_chip_label();
+                        if !lbl.is_empty() {
+                            chips.push(lbl);
+                        }
+                    }
+                    if !chips.is_empty() {
+                        chips.join(" ")
+                    } else if !c.orgs_summary.is_empty() {
+                        sanitize_legacy_icons(&c.orgs_summary)
+                    } else {
+                        "No Org".to_string()
+                    }
+                };
                 ui.label(
                     RichText::new(format!(
                         "{} {}{} · {} ({})",
-                        prefix, c.handle, age, c.orgs_summary, c.primary_source
+                        prefix, c.handle, age, org_txt, c.primary_source
                     ))
                     .size(10.5)
                     .color(col),

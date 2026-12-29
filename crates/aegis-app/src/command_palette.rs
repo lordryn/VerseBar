@@ -5,10 +5,10 @@ use std::sync::{Arc, Mutex};
 
 use aegis_core::input::win32::restore_external_foreground_window;
 use aegis_core::runtime::AegisRuntimeContext;
-use aegis_core::sc::bolo::BoloStanding;
+use aegis_core::sc::bolo::{BoloEvaluation, BoloStanding};
+use aegis_core::sc::rsi::{citizen_profile_url, RsiDossierProfile, RsiSuggestion};
 use aegis_core::verse::timers::MissionTimerService;
 use egui::{Color32, Key, RichText, Rounding, Stroke, Ui};
-use serde_json::Value;
 
 use crate::theme::*;
 
@@ -28,6 +28,9 @@ pub enum PaletteUiCommand {
         widen: bool,
         verse_tool_and_query: Option<(String, String)>,
     },
+    OpenRsiLookup {
+        handle: String,
+    },
     ToggleHudEdit,
     ClosePalette,
 }
@@ -43,14 +46,15 @@ pub struct CommandPaletteState {
 pub enum InlinePaletteResult {
     Loading(String),
     RsiDossier {
-        handle: String,
-        summary: String,
-        orgs: String,
-        age: String,
-        is_kos: bool,
+        profile: RsiDossierProfile,
+        bolo: BoloEvaluation,
+    },
+    RsiNotFound {
+        query: String,
+        error: String,
+        suggestions: Vec<RsiSuggestion>,
     },
     UexMatches(Vec<(String, i32, i64, String, String, i32)>),
-    Message(String),
 }
 
 impl CommandPaletteState {
@@ -158,48 +162,190 @@ impl CommandPaletteState {
                             InlinePaletteResult::Loading(msg) => {
                                 ui.label(RichText::new(msg).color(ACCENT_CYAN));
                             }
-                            InlinePaletteResult::Message(msg) => {
-                                ui.label(RichText::new(msg).color(ACCENT_EMERALD_LIGHT));
-                            }
-                            InlinePaletteResult::RsiDossier {
-                                handle,
-                                summary,
-                                orgs,
-                                age,
-                                is_kos,
-                            } => {
+                            InlinePaletteResult::RsiDossier { profile, bolo } => {
+                                let is_kos = bolo.standing == BoloStanding::Kos;
+                                let age_lbl = if profile.account_age.is_empty() {
+                                    "Age —".to_string()
+                                } else {
+                                    profile.account_age.clone()
+                                };
+                                let disp_suffix = if !profile.display_name.is_empty()
+                                    && !profile.display_name.eq_ignore_ascii_case(&profile.handle)
+                                {
+                                    format!(" aka {}", profile.display_name)
+                                } else {
+                                    String::new()
+                                };
+                                let rsi_url = if !profile.profile_url.is_empty() {
+                                    profile.profile_url.clone()
+                                } else {
+                                    citizen_profile_url(&profile.handle)
+                                };
                                 draw_card(ui, BORDER_CYAN, |ui| {
-                                    ui.horizontal(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
                                         ui.label(
                                             RichText::new(format!(
-                                                "{} {} ({})",
+                                                "{} {}{} ({})",
                                                 ph::USER,
-                                                handle,
-                                                age
+                                                profile.handle,
+                                                disp_suffix,
+                                                age_lbl
                                             ))
                                             .strong()
                                             .color(Color32::WHITE),
                                         );
+                                        if !bolo.badge_text.is_empty() {
+                                            let bcol = match bolo.standing {
+                                                BoloStanding::Kos => ACCENT_CRIMSON_LIGHT,
+                                                BoloStanding::Watch => ACCENT_AMBER_LIGHT,
+                                                BoloStanding::Ally => ACCENT_EMERALD_LIGHT,
+                                                BoloStanding::None => TEXT_SECONDARY,
+                                            };
+                                            ui.label(
+                                                RichText::new(sanitize_legacy_icons(&bolo.badge_text))
+                                                    .size(11.0)
+                                                    .strong()
+                                                    .color(bcol),
+                                            );
+                                        }
+                                        if compact_link_chip(
+                                            ui,
+                                            &format!("{} Main Lookup", ph::MAGNIFYING_GLASS),
+                                            ACCENT_CYAN,
+                                            BORDER_CYAN,
+                                            BG_PILL,
+                                            "Open full dossier in Intel & BOLO tab",
+                                        )
+                                        .clicked()
+                                        {
+                                            out_cmd = Some(PaletteUiCommand::OpenRsiLookup {
+                                                handle: profile.handle.clone(),
+                                            });
+                                        }
+                                        if !rsi_url.is_empty()
+                                            && compact_link_chip(
+                                                ui,
+                                                &format!("{} RSI", ph::ARROW_SQUARE_OUT),
+                                                ACCENT_SKY,
+                                                BORDER_PILL,
+                                                BG_PILL,
+                                                &format!("Open {}", rsi_url),
+                                            )
+                                            .clicked()
+                                        {
+                                            open_external_url(&rsi_url);
+                                        }
                                         if !is_kos
                                             && styled_btn(
                                                 ui,
-                                                &format!("{} Tag {} KOS", ph::SIREN, handle),
+                                                &format!("{} Tag {} KOS", ph::SIREN, profile.handle),
                                                 "DangerBtn",
                                             )
                                             .clicked()
                                         {
                                             ctx.bolo.upsert(
-                                                &handle,
+                                                &profile.handle,
                                                 false,
                                                 BoloStanding::Kos,
                                                 "Tagged via Command Palette",
                                             );
                                         }
                                     });
-                                    ui.label(RichText::new(orgs).size(11.5).color(ACCENT_CYAN));
-                                    ui.label(
-                                        RichText::new(summary).size(11.0).color(TEXT_SECONDARY),
-                                    );
+                                    ui.horizontal_wrapped(|ui| {
+                                        let mut has_org_chip = false;
+                                        if let Some(ref m) = profile.main_org {
+                                            render_org_link_chip(ui, m, true);
+                                            has_org_chip = true;
+                                        }
+                                        for a in profile.affiliated_orgs.iter().take(3) {
+                                            render_org_link_chip(ui, a, true);
+                                            has_org_chip = true;
+                                        }
+                                        if !has_org_chip {
+                                            let txt = if profile.orgs_summary.is_empty() {
+                                                "No Org (Freelancer)"
+                                            } else {
+                                                profile.orgs_summary.as_str()
+                                            };
+                                            ui.label(RichText::new(txt).size(11.5).color(ACCENT_CYAN));
+                                        }
+                                    });
+                                    let mut meta = Vec::new();
+                                    if !profile.enlisted.is_empty() {
+                                        meta.push(format!("Enlisted: {}", profile.enlisted));
+                                    }
+                                    if !profile.uee_record.is_empty() {
+                                        meta.push(format!("Record: {}", profile.uee_record));
+                                    }
+                                    if !profile.location.is_empty() {
+                                        meta.push(profile.location.clone());
+                                    }
+                                    if !meta.is_empty() {
+                                        ui.label(
+                                            RichText::new(meta.join("  ·  "))
+                                                .size(11.0)
+                                                .color(TEXT_SECONDARY),
+                                        );
+                                    }
+                                });
+                            }
+                            InlinePaletteResult::RsiNotFound {
+                                query,
+                                error,
+                                suggestions,
+                            } => {
+                                draw_card(ui, BORDER_SUBTLE, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("{} {}", ph::WARNING, error))
+                                                .size(11.5)
+                                                .color(ACCENT_AMBER_LIGHT),
+                                        );
+                                        if compact_link_chip(
+                                            ui,
+                                            &format!("{} Main Lookup", ph::MAGNIFYING_GLASS),
+                                            ACCENT_CYAN,
+                                            BORDER_CYAN,
+                                            BG_PILL,
+                                            "Open in Intel & BOLO tab",
+                                        )
+                                        .clicked()
+                                        {
+                                            out_cmd = Some(PaletteUiCommand::OpenRsiLookup {
+                                                handle: query.clone(),
+                                            });
+                                        }
+                                    });
+                                    if !suggestions.is_empty() {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                RichText::new("Suggestions:")
+                                                    .size(10.5)
+                                                    .color(TEXT_MUTED),
+                                            );
+                                            for sg in suggestions {
+                                                let lbl = if sg.org_sid.is_empty() {
+                                                    format!("@{}", sg.handle)
+                                                } else {
+                                                    format!("@{} [{}]", sg.handle, sg.org_sid)
+                                                };
+                                                if compact_link_chip(
+                                                    ui,
+                                                    &lbl,
+                                                    ACCENT_SKY,
+                                                    BORDER_PILL,
+                                                    BG_PILL,
+                                                    "Open in Main Lookup",
+                                                )
+                                                .clicked()
+                                                {
+                                                    out_cmd = Some(PaletteUiCommand::OpenRsiLookup {
+                                                        handle: sg.handle.clone(),
+                                                    });
+                                                }
+                                            }
+                                        });
+                                    }
                                 });
                             }
                             InlinePaletteResult::UexMatches(rows) => {
@@ -265,42 +411,24 @@ impl CommandPaletteState {
             let c = Arc::clone(ctx);
             rt.spawn(async move {
                 let val = c.sc_intel.lookup_rsi(&h, false).await;
-                let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
-                let res = if ok {
-                    let handle_out = val
-                        .get("handle")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&h)
-                        .to_string();
-                    let age = val
-                        .get("account_age")
-                        .and_then(Value::as_str)
-                        .unwrap_or("Unknown age")
-                        .to_string();
-                    let orgs = val
-                        .get("orgs_summary")
-                        .and_then(Value::as_str)
-                        .unwrap_or("No Org")
-                        .to_string();
-                    let enlisted = val
-                        .get("enlisted")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    let uee = val
-                        .get("uee_record")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    let is_kos = c.sc_intel.evaluate_pilot_bolo(&handle_out).standing
-                        == BoloStanding::Kos;
+                let prof: RsiDossierProfile = serde_json::from_value(val.clone()).unwrap_or_default();
+                let res = if prof.ok {
+                    let bolo: BoloEvaluation = val
+                        .get("bolo")
+                        .and_then(|b| serde_json::from_value(b.clone()).ok())
+                        .unwrap_or_else(|| c.sc_intel.evaluate_pilot_bolo(&prof.handle));
                     InlinePaletteResult::RsiDossier {
-                        handle: handle_out,
-                        summary: format!("Enlisted: {}  ·  Record: {}", enlisted, uee),
-                        orgs,
-                        age,
-                        is_kos,
+                        profile: prof,
+                        bolo,
                     }
                 } else {
-                    InlinePaletteResult::Message(format!("Citizen @{} not found", h))
+                    InlinePaletteResult::RsiNotFound {
+                        query: h.clone(),
+                        error: prof
+                            .error
+                            .unwrap_or_else(|| format!("Citizen @{} not found", h)),
+                        suggestions: prof.suggestions,
+                    }
                 };
                 if let Ok(mut g) = slot.lock() {
                     *g = Some(res);

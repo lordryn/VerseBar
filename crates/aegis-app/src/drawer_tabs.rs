@@ -13,14 +13,16 @@ use std::time::{Duration, Instant};
 use aegis_core::input::hotkeys::{SLOT_COMMAND_PALETTE, SLOT_TOGGLE_DRAWER};
 use aegis_core::input::sdl3::HosasConflictAuditor;
 use aegis_core::runtime::AegisRuntimeContext;
-use aegis_core::sc::bolo::BoloStanding;
+use aegis_core::sc::bolo::{BoloEvaluation, BoloStanding};
 use aegis_core::sc::panels::*;
+use aegis_core::sc::rsi::{
+    citizen_profile_url, org_profile_url, RsiDossierProfile, RsiOrgSummary, RsiSuggestion,
+};
 use aegis_core::sc::voice_cues::ScVoiceCueService;
 use aegis_core::verse::timers::MissionTimerService;
 use aegis_core::verse::uex::{CommodityTradeSummary, ShipCargoSpec};
 use chrono::Utc;
 use egui::{Color32, FontId, RichText, Ui};
-use serde_json::Value;
 
 use crate::command_palette::DrawerTab;
 use crate::theme::*;
@@ -83,6 +85,78 @@ fn show_status(ui: &mut Ui, slot: &Arc<Mutex<(String, bool, Instant)>>) {
     }
 }
 
+fn is_lookupable_pilot(raw: &str) -> bool {
+    let clean = raw.trim().trim_start_matches('@');
+    if clean.len() < 3 || clean.contains(' ') {
+        return false;
+    }
+    !matches!(
+        clean.to_ascii_lowercase().as_str(),
+        "unknown" | "npc" | "none" | "null" | "environment" | "standby"
+    )
+}
+
+fn render_pilot_handle_and_links(
+    ui: &mut Ui,
+    ctx: &Arc<AegisRuntimeContext>,
+    handle: &str,
+    color: Color32,
+    show_cached_orgs: bool,
+    pending_lookup: &mut Option<String>,
+) {
+    let clean = handle.trim().trim_start_matches('@');
+    if !is_lookupable_pilot(clean) {
+        ui.label(RichText::new(handle).size(11.0).color(color));
+        return;
+    }
+    if compact_link_chip(
+        ui,
+        &format!("{} {}", ph::MAGNIFYING_GLASS, clean),
+        color,
+        BORDER_SUBTLE,
+        BG_PILL,
+        &format!("Lookup {} in main RSI Dossier", clean),
+    )
+    .clicked()
+    {
+        *pending_lookup = Some(clean.to_string());
+    }
+    let rsi_url = citizen_profile_url(clean);
+    if !rsi_url.is_empty()
+        && compact_link_chip(
+            ui,
+            &format!("{} RSI", ph::ARROW_SQUARE_OUT),
+            ACCENT_SKY,
+            BORDER_PILL,
+            BG_INPUT,
+            &format!("Open {}", rsi_url),
+        )
+        .clicked()
+    {
+        open_external_url(&rsi_url);
+    }
+    if show_cached_orgs {
+        if let Some(prof) = ctx.sc_intel.get_cached_pilot_profile(clean) {
+            if let Some(ref m) = prof.main_org {
+                render_org_link_chip(ui, m, false);
+            }
+            let aff_limit = if prof.main_org.is_some() { 1 } else { 2 };
+            for a in prof.affiliated_orgs.iter().take(aff_limit) {
+                render_org_link_chip(ui, a, false);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct RsiLookupUiState {
+    pub loading_handle: Option<String>,
+    pub profile: Option<RsiDossierProfile>,
+    pub bolo: Option<BoloEvaluation>,
+    pub suggestions: Vec<RsiSuggestion>,
+    pub error: Option<String>,
+}
+
 pub struct SharedTabsUiState {
     // Verse WebView2
     pub webview_host: VerseWebViewHost,
@@ -99,7 +173,8 @@ pub struct SharedTabsUiState {
 
     // SC Intel & BOLO
     pub rsi_search_input: String,
-    pub rsi_lookup_status: Arc<Mutex<String>>,
+    pub rsi_lookup: Arc<Mutex<RsiLookupUiState>>,
+    pub pending_tab_switch: Option<DrawerTab>,
     pub bolo_target_input: String,
     pub bolo_is_org: bool,
     pub bolo_standing_idx: usize,
@@ -152,7 +227,8 @@ impl SharedTabsUiState {
             new_panel_title: String::new(),
             new_panel_cols: 2,
             rsi_search_input: String::new(),
-            rsi_lookup_status: Arc::new(Mutex::new(String::new())),
+            rsi_lookup: Arc::new(Mutex::new(RsiLookupUiState::default())),
+            pending_tab_switch: None,
             bolo_target_input: String::new(),
             bolo_is_org: false,
             bolo_standing_idx: 0,
@@ -176,6 +252,66 @@ impl SharedTabsUiState {
             uex_token_input: verse_cfg.uex_bearer_token.clone(),
             muted_pilot_input: String::new(),
         }
+    }
+
+    pub fn trigger_main_rsi_lookup(
+        &mut self,
+        handle: &str,
+        ctx: &Arc<AegisRuntimeContext>,
+        rt: &tokio::runtime::Handle,
+        refresh: bool,
+        switch_to_intel_tab: bool,
+        repaint_ctx: Option<egui::Context>,
+    ) {
+        let clean = handle.trim().trim_start_matches('@').to_string();
+        if clean.is_empty() {
+            return;
+        }
+        self.rsi_search_input = clean.clone();
+        if switch_to_intel_tab {
+            self.pending_tab_switch = Some(DrawerTab::ScIntel);
+        }
+        let slot = Arc::clone(&self.rsi_lookup);
+        if let Ok(mut g) = slot.lock() {
+            g.loading_handle = Some(clean.clone());
+            g.error = None;
+        }
+        let c = Arc::clone(ctx);
+        rt.spawn(async move {
+            let val = c.sc_intel.lookup_rsi(&clean, refresh).await;
+            let prof: RsiDossierProfile = serde_json::from_value(val.clone()).unwrap_or_default();
+            let bolo: Option<BoloEvaluation> = val
+                .get("bolo")
+                .and_then(|b| serde_json::from_value(b.clone()).ok())
+                .or_else(|| {
+                    if prof.ok {
+                        Some(c.sc_intel.evaluate_pilot_bolo(&prof.handle))
+                    } else {
+                        None
+                    }
+                });
+
+            if let Ok(mut g) = slot.lock() {
+                g.loading_handle = None;
+                if prof.ok {
+                    g.error = None;
+                    g.suggestions.clear();
+                    g.bolo = bolo;
+                    g.profile = Some(prof);
+                } else {
+                    g.profile = None;
+                    g.bolo = None;
+                    g.suggestions = prof.suggestions;
+                    g.error = Some(
+                        prof.error
+                            .unwrap_or_else(|| format!("Citizen '{}' not found", clean)),
+                    );
+                }
+            }
+            if let Some(rc) = repaint_ctx {
+                rc.request_repaint();
+            }
+        });
     }
 
     pub fn render_active_tab(
@@ -337,6 +473,7 @@ impl SharedTabsUiState {
                 rows.push(cur);
             }
 
+            let mut pending_mfd_lookup: Option<String> = None;
             for row in rows {
                 let n = if row.len() == 1 && row[0].full_width { 1 } else { cols };
                 ui.columns(n, |columns| {
@@ -344,11 +481,25 @@ impl SharedTabsUiState {
                         let col_ui = &mut columns[i];
                         draw_card(col_ui, BORDER_SUBTLE, |ui| {
                             ui.set_width(ui.available_width());
-                            render_mfd_slot_card(ui, ctx, rt, &active_panel.id, slot, &sc5, armed, edit, &status);
+                            render_mfd_slot_card(
+                                ui,
+                                ctx,
+                                rt,
+                                &active_panel.id,
+                                slot,
+                                &sc5,
+                                armed,
+                                edit,
+                                &status,
+                                &mut pending_mfd_lookup,
+                            );
                         });
                     }
                 });
                 ui.add_space(6.0);
+            }
+            if let Some(h) = pending_mfd_lookup {
+                self.trigger_main_rsi_lookup(&h, ctx, rt, false, true, Some(ui.ctx().clone()));
             }
         });
     }
@@ -362,10 +513,10 @@ impl SharedTabsUiState {
         ctx: &Arc<AegisRuntimeContext>,
         rt: &tokio::runtime::Handle,
     ) {
-
-        // RSI Citizen Lookup Bar
+        // RSI Citizen Lookup Bar & Structured Dossier Card
+        let mut pending_lookup: Option<(String, bool)> = None;
         draw_card(ui, BORDER_SUBTLE, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(format!("{} RSI Dossier:", ph::MAGNIFYING_GLASS))
                         .strong()
@@ -373,53 +524,211 @@ impl SharedTabsUiState {
                 );
                 let resp = ui.add_sized(
                     [180.0, 24.0],
-                    egui::TextEdit::singleline(&mut self.rsi_search_input).hint_text("Pilot handle..."),
+                    egui::TextEdit::singleline(&mut self.rsi_search_input)
+                        .hint_text("Pilot handle or moniker..."),
                 );
                 let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if styled_btn(ui, "Lookup", "PrimaryBtn").clicked() || enter {
                     let h = self.rsi_search_input.trim().trim_start_matches('@').to_string();
                     if !h.is_empty() {
-                        let out = Arc::clone(&self.rsi_lookup_status);
-                        if let Ok(mut g) = out.lock() {
-                            *g = format!("Resolving @{}...", h);
-                        }
-                        let c = Arc::clone(ctx);
-                        rt.spawn(async move {
-                            let val = c.sc_intel.lookup_rsi(&h, true).await;
-                            let txt = if val.get("ok").and_then(Value::as_bool).unwrap_or(false) {
-                                format!(
-                                    "{} {} • Age: {} • {} • Enlisted: {}",
-                                    ph::CHECK_CIRCLE,
-                                    val.get("handle").and_then(Value::as_str).unwrap_or(&h),
-                                    val.get("account_age").and_then(Value::as_str).unwrap_or("—"),
-                                    val.get("orgs_summary").and_then(Value::as_str).unwrap_or("No Org"),
-                                    val.get("enlisted").and_then(Value::as_str).unwrap_or("—")
-                                )
-                            } else {
-                                let err = val
-                                    .get("error")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("not found");
-                                format!("{} '{}': {}", ph::WARNING, h, err)
-                            };
-                            if let Ok(mut g) = out.lock() {
-                                *g = txt;
-                            }
-                        });
+                        pending_lookup = Some((h, true));
                     }
                 }
+                if styled_btn(ui, ph::ARROW_CLOCKWISE, "SecondaryBtn")
+                    .on_hover_text("Force fresh RSI lookup (bypass cache)")
+                    .clicked()
+                {
+                    let h = self.rsi_search_input.trim().trim_start_matches('@').to_string();
+                    if !h.is_empty() {
+                        pending_lookup = Some((h, true));
+                    }
+                }
+                let q_url = citizen_profile_url(&self.rsi_search_input);
+                if !q_url.is_empty()
+                    && styled_btn(ui, &format!("{} RSI", ph::ARROW_SQUARE_OUT), "SecondaryBtn")
+                        .on_hover_text(format!("Open {}", q_url))
+                        .clicked()
+                {
+                    open_external_url(&q_url);
+                }
             });
-            if let Ok(g) = self.rsi_lookup_status.lock() {
-                if !g.is_empty() {
-                    ui.label(RichText::new(g.as_str()).size(11.0).color(ACCENT_EMERALD_LIGHT));
+
+            let snap = self.rsi_lookup.lock().map(|g| g.clone()).unwrap_or_default();
+            if let Some(ref loading) = snap.loading_handle {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new(format!("Resolving RSI Dossier for @{}...", loading))
+                            .size(11.0)
+                            .color(ACCENT_CYAN),
+                    );
+                });
+            }
+
+            if let Some(ref prof) = snap.profile {
+                ui.add_space(4.0);
+                let live_bolo = ctx.sc_intel.evaluate_pilot_bolo(&prof.handle);
+                let bolo = if live_bolo.standing != BoloStanding::None {
+                    live_bolo
+                } else {
+                    snap.bolo.clone().unwrap_or(live_bolo)
+                };
+                let rsi_url = if !prof.profile_url.is_empty() {
+                    prof.profile_url.clone()
+                } else {
+                    citizen_profile_url(&prof.handle)
+                };
+                let disp_suffix = if !prof.display_name.is_empty()
+                    && !prof.display_name.eq_ignore_ascii_case(&prof.handle)
+                {
+                    format!(" ({})", prof.display_name)
+                } else {
+                    String::new()
+                };
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("{} {}{}", ph::CHECK_CIRCLE, prof.handle, disp_suffix))
+                            .size(12.0)
+                            .strong()
+                            .color(ACCENT_EMERALD_LIGHT),
+                    );
+                    if !bolo.badge_text.is_empty() {
+                        let bcol = match bolo.standing {
+                            BoloStanding::Kos => ACCENT_CRIMSON_LIGHT,
+                            BoloStanding::Watch => ACCENT_AMBER_LIGHT,
+                            BoloStanding::Ally => ACCENT_EMERALD_LIGHT,
+                            BoloStanding::None => TEXT_SECONDARY,
+                        };
+                        ui.label(
+                            RichText::new(sanitize_legacy_icons(&bolo.badge_text))
+                                .size(11.0)
+                                .strong()
+                                .color(bcol),
+                        );
+                    }
+                    if !rsi_url.is_empty()
+                        && compact_link_chip(
+                            ui,
+                            &format!("{} Open RSI", ph::ARROW_SQUARE_OUT),
+                            ACCENT_SKY,
+                            BORDER_CYAN,
+                            BG_PILL,
+                            &format!("Open {}", rsi_url),
+                        )
+                        .clicked()
+                    {
+                        open_external_url(&rsi_url);
+                    }
+                    if ui.small_button("KOS").on_hover_text("Add pilot to BOLO as KOS").clicked() {
+                        ctx.bolo.upsert(&prof.handle, false, BoloStanding::Kos, "RSI Dossier");
+                    }
+                    if ui.small_button("Watch").clicked() {
+                        ctx.bolo.upsert(&prof.handle, false, BoloStanding::Watch, "RSI Dossier");
+                    }
+                    if ui.small_button("Ally").clicked() {
+                        ctx.bolo.upsert(&prof.handle, false, BoloStanding::Ally, "RSI Dossier");
+                    }
+                });
+
+                let mut meta_parts = Vec::new();
+                meta_parts.push(format!(
+                    "Age: {}",
+                    if prof.account_age.is_empty() { "—" } else { prof.account_age.as_str() }
+                ));
+                meta_parts.push(format!(
+                    "Enlisted: {}",
+                    if prof.enlisted.is_empty() { "—" } else { prof.enlisted.as_str() }
+                ));
+                if !prof.uee_record.is_empty() {
+                    meta_parts.push(format!("Record: {}", prof.uee_record));
+                }
+                if !prof.location.is_empty() {
+                    meta_parts.push(prof.location.clone());
+                }
+                if !prof.fluency.is_empty() {
+                    meta_parts.push(prof.fluency.clone());
+                }
+                if !prof.resolved_via.is_empty() {
+                    meta_parts.push(format!("via {}", prof.resolved_via));
+                }
+                ui.label(
+                    RichText::new(meta_parts.join(" · "))
+                        .size(11.0)
+                        .color(if prof.is_new_account { ACCENT_AMBER_LIGHT } else { TEXT_SECONDARY }),
+                );
+
+                ui.horizontal_wrapped(|ui| {
+                    let mut any_org = false;
+                    if let Some(ref main_org) = prof.main_org {
+                        ui.label(RichText::new("Main:").size(10.5).color(TEXT_MUTED));
+                        render_org_link_chip(ui, main_org, true);
+                        any_org = true;
+                    }
+                    if !prof.affiliated_orgs.is_empty() {
+                        ui.label(RichText::new("Affil:").size(10.5).color(TEXT_MUTED));
+                        for a in prof.affiliated_orgs.iter().take(4) {
+                            render_org_link_chip(ui, a, true);
+                        }
+                        if prof.affiliated_orgs.len() > 4 {
+                            ui.label(
+                                RichText::new(format!("+{} more", prof.affiliated_orgs.len() - 4))
+                                    .size(10.5)
+                                    .color(TEXT_MUTED),
+                            );
+                        }
+                        any_org = true;
+                    }
+                    if !any_org {
+                        let txt = if prof.orgs_summary.is_empty() {
+                            "No Org (Freelancer)"
+                        } else {
+                            prof.orgs_summary.as_str()
+                        };
+                        ui.label(RichText::new(txt).size(11.0).color(TEXT_MUTED));
+                    }
+                });
+            } else if let Some(ref err) = snap.error {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("{} {}", ph::WARNING, err))
+                        .size(11.0)
+                        .color(ACCENT_AMBER_LIGHT),
+                );
+                if !snap.suggestions.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Try:").size(10.5).color(TEXT_MUTED));
+                        for sg in &snap.suggestions {
+                            let lbl = if sg.org_sid.is_empty() {
+                                format!("@{}", sg.handle)
+                            } else {
+                                format!("@{} [{}]", sg.handle, sg.org_sid)
+                            };
+                            if compact_link_chip(
+                                ui,
+                                &lbl,
+                                ACCENT_SKY,
+                                BORDER_PILL,
+                                BG_PILL,
+                                "Run main lookup for this citizen",
+                            )
+                            .clicked()
+                            {
+                                pending_lookup = Some((sg.handle.clone(), false));
+                            }
+                        }
+                    });
                 }
             }
         });
 
         ui.add_space(6.0);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            // Seen Contacts
+            // Seen Contacts & Game.log Sightings
             let seen = ctx.sc_intel.latest_seen();
+            let ship_owners = ctx.sc_intel.tailer.get_recent_ship_owners(1800);
+            let prox_ships = ctx.sc_intel.tailer.get_active_proximity_ships();
             let muted = ctx.sc_intel.get_settings().muted_pilots;
             draw_card(ui, BORDER_CYAN, |ui| {
                 ui.label(
@@ -441,18 +750,37 @@ impl SharedTabsUiState {
                             BoloStanding::Ally => ACCENT_EMERALD_LIGHT,
                             BoloStanding::None => if is_muted { TEXT_MUTED } else { TEXT_PRIMARY },
                         };
-                        ui.label(
-                            RichText::new(format!(
-                                "{} {} [{}] · {} ({}s ago)",
-                                ph::USER,
-                                c.handle,
-                                c.account_age,
-                                sanitize_legacy_icons(&c.orgs_summary),
-                                c.ago_sec
-                            ))
-                            .size(11.0)
-                            .color(col),
-                        );
+                        let icon = if c.low_confidence { "?" } else { ph::USER };
+                        ui.label(RichText::new(icon).size(11.0).color(col));
+
+                        let mut clicked_handle: Option<String> = None;
+                        render_pilot_handle_and_links(ui, ctx, &c.handle, col, false, &mut clicked_handle);
+                        if let Some(h) = clicked_handle {
+                            pending_lookup = Some((h, false));
+                        }
+
+                        if !c.account_age.is_empty() {
+                            ui.label(RichText::new(format!("[{}]", c.account_age)).size(10.5).color(col));
+                        }
+
+                        let mut rendered_org_chip = false;
+                        if let Some(ref m_org) = c.main_org {
+                            render_org_link_chip(ui, m_org, false);
+                            rendered_org_chip = true;
+                        }
+                        let aff_cap = if c.main_org.is_some() { 2 } else { 3 };
+                        for a in c.affiliated_orgs.iter().take(aff_cap) {
+                            render_org_link_chip(ui, a, false);
+                            rendered_org_chip = true;
+                        }
+                        if !rendered_org_chip {
+                            let sum = sanitize_legacy_icons(&c.orgs_summary);
+                            if !sum.is_empty() {
+                                ui.label(RichText::new(sum).size(10.5).color(TEXT_SECONDARY));
+                            }
+                        }
+
+                        ui.label(RichText::new(format!("({}s ago)", c.ago_sec)).size(10.5).color(TEXT_MUTED));
                         if ui.small_button("KOS").on_hover_text("Add to BOLO as Kill-On-Sight").clicked() {
                             ctx.bolo.upsert(&c.handle, false, BoloStanding::Kos, "Seen board");
                         }
@@ -475,7 +803,41 @@ impl SharedTabsUiState {
                         }
                     });
                 }
-                if seen.characters.is_empty() {
+                for tag in &seen.ship_tags {
+                    let tcol = if tag.iff == "HOSTILE" { ACCENT_CRIMSON_LIGHT } else { TEXT_SECONDARY };
+                    ui.label(
+                        RichText::new(format!(
+                            "{} {} [{}] {} ({}x · {}s ago)",
+                            ph::TARGET,
+                            tag.tag,
+                            tag.iff,
+                            tag.distance,
+                            tag.sightings,
+                            tag.ago_sec
+                        ))
+                        .size(10.5)
+                        .color(tcol),
+                    );
+                }
+                for own in &ship_owners {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(format!("{} Comms:", ph::BROADCAST)).size(10.5).color(ACCENT_CYAN));
+                        let mut clicked_handle: Option<String> = None;
+                        render_pilot_handle_and_links(ui, ctx, &own.handle, TEXT_PRIMARY, true, &mut clicked_handle);
+                        if let Some(h) = clicked_handle {
+                            pending_lookup = Some((h, false));
+                        }
+                        ui.label(RichText::new(format!("· {}", own.ship_name)).size(10.5).color(TEXT_SECONDARY));
+                    });
+                }
+                for p in &prox_ships {
+                    ui.label(
+                        RichText::new(format!("{} {} (Radar Bubble)", ph::BROADCAST, p.ship_name))
+                            .size(10.5)
+                            .color(TEXT_SECONDARY),
+                    );
+                }
+                if seen.characters.is_empty() && seen.ship_tags.is_empty() && ship_owners.is_empty() && prox_ships.is_empty() {
                     ui.label(
                         RichText::new("No contacts on board yet.")
                             .size(11.0)
@@ -529,19 +891,41 @@ impl SharedTabsUiState {
                     ui.label(RichText::new("Watchlist is empty.").size(11.0).color(TEXT_MUTED));
                 }
                 for entry in entries {
-                    ui.horizontal(|ui| {
-                        let kind = if entry.is_org { "ORG" } else { "PILOT" };
+                    ui.horizontal_wrapped(|ui| {
                         let col = match entry.standing.to_ascii_uppercase().as_str() {
                             "KOS" => ACCENT_CRIMSON_LIGHT,
                             "WATCH" => ACCENT_AMBER_LIGHT,
                             "ALLY" => ACCENT_EMERALD_LIGHT,
                             _ => TEXT_SECONDARY,
                         };
-                        ui.label(
-                            RichText::new(format!("[{}] {} ({}) — {}", entry.standing, entry.target, kind, entry.note))
-                                .size(11.0)
-                                .color(col),
-                        );
+                        ui.label(RichText::new(format!("[{}]", entry.standing)).size(11.0).strong().color(col));
+                        if entry.is_org {
+                            let org = ctx
+                                .sc_intel
+                                .get_cached_org_by_sid(&entry.target)
+                                .unwrap_or_else(|| RsiOrgSummary {
+                                    sid: entry.target.clone(),
+                                    name: entry.target.clone(),
+                                    url: org_profile_url(&entry.target),
+                                    ..Default::default()
+                                });
+                            render_org_link_chip(ui, &org, false);
+                            let note_s = if entry.note.is_empty() {
+                                "(ORG)".to_string()
+                            } else {
+                                format!("(ORG) — {}", entry.note)
+                            };
+                            ui.label(RichText::new(note_s).size(11.0).color(col));
+                        } else {
+                            let mut clicked_handle: Option<String> = None;
+                            render_pilot_handle_and_links(ui, ctx, &entry.target, col, true, &mut clicked_handle);
+                            if let Some(h) = clicked_handle {
+                                pending_lookup = Some((h, false));
+                            }
+                            if !entry.note.is_empty() {
+                                ui.label(RichText::new(format!("— {}", entry.note)).size(11.0).color(col));
+                            }
+                        }
                         if ui.small_button(ph::X).on_hover_text("Remove").clicked() {
                             ctx.bolo.remove(&entry.target, entry.is_org);
                         }
@@ -569,21 +953,32 @@ impl SharedTabsUiState {
                     ui.label(RichText::new("No combat events this session.").size(11.0).color(TEXT_MUTED));
                 }
                 for k in kills.iter().rev().take(30) {
-                    ui.label(
-                        RichText::new(format!(
-                            "[{}] {} {} {} · {} [{}]",
-                            k.time_text,
-                            k.killer,
-                            ph::ARROW_RIGHT,
-                            k.victim,
-                            k.ship_name,
-                            k.method_tag
-                        ))
-                        .size(11.0),
-                    );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(format!("[{}]", k.time_text)).size(11.0).color(TEXT_MUTED));
+                        let mut clicked_k: Option<String> = None;
+                        render_pilot_handle_and_links(ui, ctx, &k.killer, TEXT_PRIMARY, true, &mut clicked_k);
+                        if let Some(h) = clicked_k {
+                            pending_lookup = Some((h, false));
+                        }
+                        ui.label(RichText::new(ph::ARROW_RIGHT).size(11.0).color(TEXT_SECONDARY));
+                        let mut clicked_v: Option<String> = None;
+                        render_pilot_handle_and_links(ui, ctx, &k.victim, TEXT_PRIMARY, true, &mut clicked_v);
+                        if let Some(h) = clicked_v {
+                            pending_lookup = Some((h, false));
+                        }
+                        ui.label(
+                            RichText::new(format!("· {} [{}]", k.ship_name, k.method_tag))
+                                .size(11.0)
+                                .color(TEXT_SECONDARY),
+                        );
+                    });
                 }
             });
         });
+
+        if let Some((h, refresh)) = pending_lookup {
+            self.trigger_main_rsi_lookup(&h, ctx, rt, refresh, false, Some(ui.ctx().clone()));
+        }
     }
 
     // =========================================================================
@@ -1120,8 +1515,9 @@ impl SharedTabsUiState {
     // =========================================================================
     // 7. Settings
     // =========================================================================
-    fn render_settings(&mut self, ui: &mut Ui, ctx: &Arc<AegisRuntimeContext>, _rt: &tokio::runtime::Handle) {
+    fn render_settings(&mut self, ui: &mut Ui, ctx: &Arc<AegisRuntimeContext>, rt: &tokio::runtime::Handle) {
         show_status(ui, &self.settings_status);
+        let mut pending_settings_lookup: Option<String> = None;
 
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             let mut sc_cfg = ctx.sc_intel.get_settings();
@@ -1237,7 +1633,8 @@ impl SharedTabsUiState {
                     });
                     ui.horizontal_wrapped(|ui| {
                         for m in &sc_cfg.muted_pilots {
-                            if ui.small_button(format!("{} {}", m, ph::X)).on_hover_text("Unmute").clicked() {
+                            render_pilot_handle_and_links(ui, ctx, m, TEXT_SECONDARY, true, &mut pending_settings_lookup);
+                            if ui.small_button(ph::X).on_hover_text("Unmute").clicked() {
                                 let h = m.clone();
                                 ctx.sc_intel.update_settings(|s| s.muted_pilots.retain(|x| x != &h));
                             }
@@ -1406,11 +1803,29 @@ impl SharedTabsUiState {
                             } else {
                                 for item in recent.iter().take(8) {
                                     let ts = item.triggered_utc.with_timezone(&chrono::Local).format("%H:%M:%S");
-                                    ui.label(
-                                        RichText::new(format!("{} · {} ({})", ts, item.definition.title, item.context_detail))
-                                            .size(10.5)
-                                            .color(TEXT_SECONDARY),
-                                    );
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("{} · {}", ts, item.definition.title))
+                                                .size(10.5)
+                                                .color(TEXT_SECONDARY),
+                                        );
+                                        if is_lookupable_pilot(&item.context_detail) {
+                                            render_pilot_handle_and_links(
+                                                ui,
+                                                ctx,
+                                                &item.context_detail,
+                                                TEXT_SECONDARY,
+                                                true,
+                                                &mut pending_settings_lookup,
+                                            );
+                                        } else if !item.context_detail.is_empty() {
+                                            ui.label(
+                                                RichText::new(format!("({})", item.context_detail))
+                                                    .size(10.5)
+                                                    .color(TEXT_SECONDARY),
+                                            );
+                                        }
+                                    });
                                 }
                             }
                         });
@@ -1458,6 +1873,9 @@ impl SharedTabsUiState {
                     }
                 });
         });
+        if let Some(h) = pending_settings_lookup {
+            self.trigger_main_rsi_lookup(&h, ctx, rt, false, true, Some(ui.ctx().clone()));
+        }
     }
 }
 
@@ -1472,6 +1890,7 @@ fn render_mfd_slot_card(
     armed: bool,
     edit_mode: bool,
     status: &Arc<Mutex<(String, bool, Instant)>>,
+    pending_lookup: &mut Option<String>,
 ) {
     let title = if !slot.custom_title.is_empty() {
         slot.custom_title.clone()
@@ -1797,7 +2216,21 @@ fn render_mfd_slot_card(
                 .strong(),
             );
             for k in ctx.sc_intel.get_filtered_kills(false).iter().rev().take(3) {
-                ui.label(RichText::new(format!("{} {} {}", k.killer, ph::ARROW_RIGHT, k.victim)).size(10.5).color(TEXT_SECONDARY));
+                ui.horizontal_wrapped(|ui| {
+                    render_pilot_handle_and_links(ui, ctx, &k.killer, TEXT_SECONDARY, true, pending_lookup);
+                    ui.label(RichText::new(ph::ARROW_RIGHT).size(10.5).color(TEXT_MUTED));
+                    render_pilot_handle_and_links(ui, ctx, &k.victim, TEXT_SECONDARY, true, pending_lookup);
+                });
+            }
+            for c in seen.characters.iter().take(3) {
+                ui.horizontal_wrapped(|ui| {
+                    render_pilot_handle_and_links(ui, ctx, &c.handle, TEXT_PRIMARY, false, pending_lookup);
+                    if let Some(ref m) = c.main_org {
+                        render_org_link_chip(ui, m, false);
+                    } else if let Some(a) = c.affiliated_orgs.first() {
+                        render_org_link_chip(ui, a, false);
+                    }
+                });
             }
         }
         WIDGET_ACTION_PAD => {}

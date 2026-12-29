@@ -1083,6 +1083,9 @@ impl AegisCockpitApp {
                     let hwnd_opt = if cur_hwnd != 0 { Some(cur_hwnd) } else { None };
                     self.tabs_ui
                         .render_active_tab(ui, self.drawer_tab, &self.ctx, &self.rt, hwnd_opt);
+                    if let Some(next_tab) = self.tabs_ui.pending_tab_switch.take() {
+                        self.drawer_tab = next_tab;
+                    }
                 });
         });
 
@@ -1448,6 +1451,18 @@ impl AegisCockpitApp {
                     self.palette_open = false;
                     self.hud_edit_mode = !self.hud_edit_mode;
                 }
+                PaletteUiCommand::OpenRsiLookup { handle } => {
+                    self.palette_open = false;
+                    self.tabs_ui.trigger_main_rsi_lookup(
+                        &handle,
+                        &self.ctx,
+                        &self.rt,
+                        false,
+                        false,
+                        Some(egui_ctx.clone()),
+                    );
+                    self.open_drawer_to(DrawerTab::ScIntel, false);
+                }
                 PaletteUiCommand::OpenDrawerTab {
                     tab,
                     widen,
@@ -1574,6 +1589,9 @@ impl AegisCockpitApp {
                     };
                     self.tabs_ui
                         .render_active_tab(ui, tab, &self.ctx, &self.rt, None);
+                    if let Some(next_tab) = self.tabs_ui.pending_tab_switch.take() {
+                        self.drawer_tab = next_tab;
+                    }
                 });
         });
 

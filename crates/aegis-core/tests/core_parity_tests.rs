@@ -1293,3 +1293,110 @@ fn sc_voice_cue_service_extended_cues_combat_suppression_history_and_compat() {
     assert!(svc.notify_squad_casualty("dead", "Wingman1"));
 }
 
+#[test]
+fn rsi_dossier_parser_location_comma_and_org_member_formatting_work_end_to_end() {
+    use aegis_core::sc::rsi::{
+        citizen_profile_url, format_member_count, org_profile_url, parse_citizen_and_orgs_html,
+        parse_org_page_summary_html,
+    };
+
+    // 1. Affiliated-only citizen (Nagata): no main org on overview, affiliated org + member count on /organizations
+    let nagata_main = r#"
+      <p class="entry citizen-record">
+        <span class="label">UEE Citizen Record</span>
+        <strong class="value">#3916217</strong>
+      </p>
+      <div class="profile left-col">
+        <div class="info">
+          <p class="entry"><strong class="value">Nagata</strong></p>
+          <p class="entry"><span class="label">Handle name</span><strong class="value">Nagata</strong></p>
+        </div>
+      </div>
+      <div class="main-org right-col visibility-">
+        <span class="title">Main organization </span>
+        <div class="inner clearfix"><div class="empty">NO MAIN ORG FOUND IN PUBLIC RECORDS</div></div>
+        <span class="deco-separator top"></span>
+      </div>
+      <div class="left-col"><div class="inner">
+        <p class="entry"><span class="label">Enlisted</span><strong class="value">Jun 13, 2024</strong></p>
+        <p class="entry"><span class="label">Location</span><strong class="value">United States <span>,</span> Vermont</strong></p>
+        <p class="entry"><span class="label">Fluency</span><strong class="value">English</strong></p>
+      </div></div>
+    "#;
+    let nagata_orgs = r#"
+      <div class="box-content org affiliation  visibility-V ">
+        <div class="thumb">
+          <a href="/orgs/ACTIVEE"><img src="/media/ACTIVEE-Logo.png" /></a>
+          <span class="members">841 members</span>
+        </div>
+        <div class="info">
+          <p class="entry orgtitle"><a href="/orgs/ACTIVEE" class="value data15">Believe Nation</a></p>
+          <p class="entry"><span class="label data11">Spectrum Identification (SID)</span><strong class="value data1">ACTIVEE</strong></p>
+          <p class="entry"><span class="label data7">Organization rank</span><strong class="value data13">Recruit</strong></p>
+        </div>
+      </div>
+    "#;
+    let prof_n = parse_citizen_and_orgs_html("nagata", nagata_main, Some(nagata_orgs), None);
+    assert!(prof_n.ok);
+    assert_eq!("Nagata", prof_n.handle);
+    assert_eq!("#3916217", prof_n.uee_record);
+    assert_eq!("Jun 13, 2024", prof_n.enlisted);
+    assert_eq!("United States, Vermont", prof_n.location);
+    assert_eq!("English", prof_n.fluency);
+    assert!(prof_n.main_org.is_none());
+    assert_eq!(1, prof_n.affiliated_orgs.len());
+    let aff = &prof_n.affiliated_orgs[0];
+    assert_eq!("ACTIVEE", aff.sid);
+    assert_eq!("Believe Nation", aff.name);
+    assert_eq!("Recruit", aff.rank);
+    assert_eq!(841, aff.members);
+    assert_eq!("https://robertsspaceindustries.com/en/orgs/ACTIVEE", aff.url);
+    assert!(prof_n.orgs_summary.contains("841 members"));
+    assert_eq!("[ACTIVEE · 841]", aff.compact_chip_label());
+    assert_eq!(
+        "https://robertsspaceindustries.com/en/citizens/Nagata",
+        citizen_profile_url("Nagata")
+    );
+    assert_eq!(
+        "https://robertsspaceindustries.com/en/orgs/WVN",
+        org_profile_url("[wvn]")
+    );
+    assert_eq!("1,234", format_member_count(1234));
+
+    // 2. Redacted org with &nbsp; entities must resolve to REDACTED without leaking "&nbsp;"
+    let redacted_main = r#"
+      <p class="entry citizen-record"><span class="label">UEE Citizen Record</span><strong class="value">#652884</strong></p>
+      <div class="profile left-col"><div class="info">
+        <p class="entry"><span class="label">Handle name</span><strong class="value">Zyloh-CIG</strong></p>
+      </div></div>
+      <div class="main-org right-col visibility-R">
+        <span class="title">Main organization </span>
+        <div class="inner clearfix"><div class="info">
+          <p class="entry"><span class="label data6">&nbsp;&nbsp;&nbsp;</span><strong class="value data6">&nbsp;&nbsp;&nbsp;</strong></p>
+        </div></div>
+        <span class="deco-separator top"></span>
+      </div>
+      <div class="left-col"><div class="inner">
+        <p class="entry"><span class="label">Enlisted</span><strong class="value">Nov 17, 2014</strong></p>
+      </div></div>
+    "#;
+    let redacted_orgs = r#"
+      <div class="box-content org main visibility-R">
+        <div class="restriction-r restriction"></div>
+        <div class="info"><p class="entry"><strong class="value data4">&nbsp;&nbsp;&nbsp;&nbsp;</strong></p></div>
+      </div>
+    "#;
+    let prof_z = parse_citizen_and_orgs_html("Zyloh-CIG", redacted_main, Some(redacted_orgs), None);
+    let m_red = prof_z.main_org.expect("redacted main org");
+    assert!(m_red.redacted);
+    assert_eq!("REDACTED", m_red.sid);
+    assert!(m_red.effective_url().is_none());
+    assert!(!prof_z.orgs_summary.contains("nbsp"));
+
+    // 3. Org page summary fallback parses member count & org title
+    let org_page = r#"<span class="count">1,234 members</span><h1>Star Fleet / <span class="symbol">FLT</span></h1>"#;
+    let (cnt, oname) = parse_org_page_summary_html(org_page);
+    assert_eq!(1234, cnt);
+    assert_eq!(Some("Star Fleet".to_string()), oname);
+}
+
